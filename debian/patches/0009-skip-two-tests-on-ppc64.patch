@@ -16,7 +16,7 @@ Last-Update: 2023-11-17
  from collections import namedtuple
  from contextlib import contextmanager
  from pathlib import Path
-@@ -471,6 +473,7 @@
+@@ -473,6 +475,7 @@
          os.remove(os.path.join(dest, 'sym'))
          shutil.rmtree(os.path.join(dest, 'sub'))
  
@@ -24,7 +24,7 @@ Last-Update: 2023-11-17
      def test_transfer_receive(self):
          self.direction_receive = True
          self.basic_transfer_tests()
-@@ -503,6 +506,7 @@
+@@ -505,6 +508,7 @@
          self.setup_dirs()
          self.mirror_test(self.kitty_home, self.kitten_home)
  

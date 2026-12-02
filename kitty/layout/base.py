@@ -1,9 +1,10 @@
 #!/usr/bin/env python
 # License: GPLv3 Copyright: 2020, Kovid Goyal <kovid at kovidgoyal.net>
 
+from collections.abc import Generator, Iterable, Iterator, Sequence
 from functools import partial
 from itertools import repeat
-from typing import Any, Dict, Generator, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import Any, NamedTuple
 
 from kitty.borders import BorderColor
 from kitty.fast_data_types import Region, set_active_window, viewport_for_window
@@ -20,10 +21,10 @@ class BorderLine(NamedTuple):
 
 class LayoutOpts:
 
-    def __init__(self, data: Dict[str, str]):
+    def __init__(self, data: dict[str, str]):
         pass
 
-    def serialized(self) -> Dict[str, Any]:
+    def serialized(self) -> dict[str, Any]:
         return {}
 
 
@@ -35,16 +36,16 @@ class LayoutData(NamedTuple):
     content_size: int = 0
 
 
-DecorationPairs = Sequence[Tuple[int, int]]
+DecorationPairs = Sequence[tuple[int, int]]
 LayoutDimension = Generator[LayoutData, None, None]
-ListOfWindows = List[WindowType]
+ListOfWindows = list[WindowType]
 
 
 class NeighborsMap(TypedDict):
-    left: List[int]
-    top: List[int]
-    right: List[int]
-    bottom: List[int]
+    left: list[int]
+    top: list[int]
+    right: list[int]
+    bottom: list[int]
 
 
 class LayoutGlobalData:
@@ -61,7 +62,7 @@ class LayoutGlobalData:
 lgd = LayoutGlobalData()
 
 
-def idx_for_id(win_id: int, windows: Iterable[WindowType]) -> Optional[int]:
+def idx_for_id(win_id: int, windows: Iterable[WindowType]) -> int | None:
     for i, w in enumerate(windows):
         if w.id == win_id:
             return i
@@ -75,7 +76,7 @@ def set_layout_options(opts: Options) -> None:
     lgd.alignment_y = -1 if opts.placement_strategy.startswith('top') else 1 if opts.placement_strategy.startswith('bottom') else 0
 
 
-def convert_bias_map(bias: Dict[int, float], number_of_windows: int, number_of_cells: int) -> Sequence[float]:
+def convert_bias_map(bias: dict[int, float], number_of_windows: int, number_of_cells: int) -> Sequence[float]:
     cells_per_window, extra = divmod(number_of_cells, number_of_windows)
     cell_map = list(repeat(cells_per_window, number_of_windows))
     cell_map[-1] += extra
@@ -84,9 +85,9 @@ def convert_bias_map(bias: Dict[int, float], number_of_windows: int, number_of_c
 
 
 def calculate_cells_map(
-    bias: Union[None, Sequence[float], Dict[int, float]],
+    bias: None | Sequence[float] | dict[int, float],
     number_of_windows: int, number_of_cells: int
-) -> List[int]:
+) -> list[int]:
     if isinstance(bias, dict):
         bias = convert_bias_map(bias, number_of_windows, number_of_cells)
     cells_per_window = number_of_cells // number_of_windows
@@ -110,7 +111,7 @@ def layout_dimension(
     start_at: int, length: int, cell_length: int,
     decoration_pairs: DecorationPairs,
     alignment: int = 0,
-    bias: Union[None, Sequence[float], Dict[int, float]] = None
+    bias: None | Sequence[float] | dict[int, float] = None
 ) -> LayoutDimension:
     number_of_windows = len(decoration_pairs)
     number_of_cells = length // cell_length
@@ -190,18 +191,18 @@ def layout_single_window(
     return window_geometry_from_layouts(x, y)
 
 
-def safe_increment_bias(old_val: float, increment: float) -> float:
+def safe_increment_bias(old_val: float, increment: float = 0) -> float:
     return max(0.1, min(old_val + increment, 0.9))
 
 
-def normalize_biases(biases: List[float]) -> List[float]:
+def normalize_biases(biases: list[float]) -> list[float]:
     s = sum(biases)
     if s == 1.0:
         return biases
     return [x/s for x in biases]
 
 
-def distribute_indexed_bias(base_bias: Sequence[float], index_bias_map: Dict[int, float]) -> Sequence[float]:
+def distribute_indexed_bias(base_bias: Sequence[float], index_bias_map: dict[int, float]) -> Sequence[float]:
     if not index_bias_map:
         return base_bias
     ans = list(base_bias)
@@ -223,22 +224,26 @@ class Layout:
     only_active_window_visible = False
 
     def __init__(self, os_window_id: int, tab_id: int, layout_opts: str = '') -> None:
-        self.os_window_id = os_window_id
-        self.tab_id = tab_id
-        self.set_active_window_in_os_window = partial(set_active_window, os_window_id, tab_id)
+        self.set_owner(os_window_id, tab_id)
         # A set of rectangles corresponding to the blank spaces at the edges of
         # this layout, i.e. spaces that are not covered by any window
-        self.blank_rects: List[Rect] = []
+        self.blank_rects: list[Rect] = []
         self.layout_opts = self.parse_layout_opts(layout_opts)
         assert self.name is not None
         self.full_name = f'{self.name}:{layout_opts}' if layout_opts else self.name
         self.remove_all_biases()
 
-    def bias_increment_for_cell(self, all_windows: WindowList, window_id: int, is_horizontal: bool) -> float:
-        self._set_dimensions()
-        return self.calculate_bias_increment_for_a_single_cell(all_windows, window_id, is_horizontal)
+    def set_owner(self, os_window_id: int, tab_id: int) -> None:
+        # Useful when moving a layout from one tab to another typically a detached tab being re-attached
+        self.os_window_id = os_window_id
+        self.tab_id = tab_id
+        self.set_active_window_in_os_window = partial(set_active_window, os_window_id, tab_id)
 
-    def calculate_bias_increment_for_a_single_cell(self, all_windows: WindowList, window_id: int, is_horizontal: bool) -> float:
+    def bias_increment_for_cell(self, all_windows: WindowList, is_horizontal: bool) -> float:
+        self._set_dimensions()
+        return self.calculate_bias_increment_for_a_single_cell(all_windows, is_horizontal)
+
+    def calculate_bias_increment_for_a_single_cell(self, all_windows: WindowList, is_horizontal: bool) -> float:
         if is_horizontal:
             return (lgd.cell_width + 1) / lgd.central.width
         return (lgd.cell_height + 1) / lgd.central.height
@@ -251,12 +256,12 @@ class Layout:
 
     def modify_size_of_window(self, all_windows: WindowList, window_id: int, increment: float, is_horizontal: bool = True) -> bool:
         idx = all_windows.group_idx_for_window(window_id)
-        if idx is None:
+        if idx is None or not increment:
             return False
         return self.apply_bias(idx, increment, all_windows, is_horizontal)
 
-    def parse_layout_opts(self, layout_opts: Optional[str] = None) -> LayoutOpts:
-        data: Dict[str, str] = {}
+    def parse_layout_opts(self, layout_opts: str | None = None) -> LayoutOpts:
+        data: dict[str, str] = {}
         if layout_opts:
             for x in layout_opts.split(';'):
                 k, v = x.partition('=')[::2]
@@ -264,7 +269,7 @@ class Layout:
                     data[k] = v
         return type(self.layout_opts)(data)
 
-    def nth_window(self, all_windows: WindowList, num: int) -> Optional[WindowType]:
+    def nth_window(self, all_windows: WindowList, num: int) -> WindowType | None:
         return all_windows.active_window_in_nth_group(num, clamp=True)
 
     def activate_nth_window(self, all_windows: WindowList, num: int) -> None:
@@ -288,23 +293,26 @@ class Layout:
         return all_windows.move_window_group(to_group=group)
 
     def add_window(
-        self, all_windows: WindowList, window: WindowType, location: Optional[str] = None,
-        overlay_for: Optional[int] = None, put_overlay_behind: bool = False
-    ) -> None:
+        self, all_windows: WindowList, window: WindowType, location: str | None = None,
+        overlay_for: int | None = None, put_overlay_behind: bool = False, bias: float | None = None,
+        next_to: WindowType | None = None,
+    ) -> WindowType | None:
         if overlay_for is not None:
             underlay = all_windows.id_map.get(overlay_for)
             if underlay is not None:
                 window.margin, window.padding = underlay.margin.copy(), underlay.padding.copy()
                 all_windows.add_window(window, group_of=overlay_for, head_of_group=put_overlay_behind)
-                return
+                return underlay
         if location == 'neighbor':
             location = 'after'
-        self.add_non_overlay_window(all_windows, window, location)
+        self.add_non_overlay_window(all_windows, window, location, bias, next_to)
+        return None
 
-    def add_non_overlay_window(self, all_windows: WindowList, window: WindowType, location: Optional[str]) -> None:
-        next_to: Optional[WindowType] = None
+    def add_non_overlay_window(
+        self, all_windows: WindowList, window: WindowType, location: str | None, bias: float | None = None, next_to: WindowType | None = None
+    ) -> None:
         before = False
-        next_to = all_windows.active_window
+        next_to = next_to or all_windows.active_window
         if location is not None:
             if location in ('after', 'vsplit', 'hsplit'):
                 pass
@@ -316,6 +324,21 @@ class Layout:
             elif location == 'last':
                 next_to = None
         all_windows.add_window(window, next_to=next_to, before=before)
+        if bias is not None:
+            idx = all_windows.group_idx_for_window(window)
+            if idx is not None:
+                self._set_dimensions()
+                self._bias_slot(all_windows, idx, bias)
+
+    def _bias_slot(self, all_windows: WindowList, idx: int, bias: float) -> bool:
+        fractional_bias = max(10, min(abs(bias), 90)) / 100
+        h, v = self.calculate_bias_increment_for_a_single_cell(all_windows, True), self.calculate_bias_increment_for_a_single_cell(all_windows, False)
+        nh, nv = lgd.central.width / lgd.cell_width, lgd.central.height / lgd.cell_height
+        f = max(-90, min(bias, 90)) / 100.
+        return self.bias_slot(all_windows, idx, fractional_bias, h * nh *f, v * nv * f)
+
+    def bias_slot(self, all_windows: WindowList, idx: int, fractional_bias: float, cell_increment_bias_h: float, cell_increment_bias_v: float) -> bool:
+        return False
 
     def update_visibility(self, all_windows: WindowList) -> None:
         active_window = all_windows.active_window
@@ -350,9 +373,9 @@ class Layout:
     def xlayout(
         self,
         groups: Iterator[WindowGroup],
-        bias: Union[None, Sequence[float], Dict[int, float]] = None,
-        start: Optional[int] = None,
-        size: Optional[int] = None,
+        bias: None | Sequence[float] | dict[int, float] = None,
+        start: int | None = None,
+        size: int | None = None,
         offset: int = 0,
         border_mult: int = 1
     ) -> LayoutDimension:
@@ -369,9 +392,9 @@ class Layout:
     def ylayout(
         self,
         groups: Iterator[WindowGroup],
-        bias: Union[None, Sequence[float], Dict[int, float]] = None,
-        start: Optional[int] = None,
-        size: Optional[int] = None,
+        bias: None | Sequence[float] | dict[int, float] = None,
+        start: int | None = None,
+        size: int | None = None,
         offset: int = 0,
         border_mult: int = 1
     ) -> LayoutDimension:
@@ -397,7 +420,7 @@ class Layout:
     def neighbors_for_window(self, window: WindowType, windows: WindowList) -> NeighborsMap:
         return {'left': [], 'right': [], 'top': [], 'bottom': []}
 
-    def compute_needs_borders_map(self, all_windows: WindowList) -> Dict[int, bool]:
+    def compute_needs_borders_map(self, all_windows: WindowList) -> dict[int, bool]:
         return all_windows.compute_needs_borders_map(lgd.draw_active_borders)
 
     def get_minimal_borders(self, windows: WindowList) -> Generator[BorderLine, None, None]:
@@ -408,8 +431,8 @@ class Layout:
         return
         yield BorderLine()  # type: ignore
 
-    def layout_action(self, action_name: str, args: Sequence[str], all_windows: WindowList) -> Optional[bool]:
+    def layout_action(self, action_name: str, args: Sequence[str], all_windows: WindowList) -> bool | None:
         pass
 
-    def layout_state(self) -> Dict[str, Any]:
+    def layout_state(self) -> dict[str, Any]:
         return {}

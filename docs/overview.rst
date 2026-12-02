@@ -146,6 +146,8 @@ option in :file:`kitty.conf`. An example, showing all available commands:
     launch --env FOO=BAR vim
     # Set the title for the next window
     launch --title "Chat with x" irssi --profile x
+    # Run a short lived command and see its output
+    launch --hold message-of-the-day
 
     # Create a new tab
     # The part after new_tab is the optional tab title which will be displayed in
@@ -165,6 +167,8 @@ option in :file:`kitty.conf`. An example, showing all available commands:
     os_window_size 80c 24c
     # Set the --class for the new OS window
     os_window_class mywindow
+    # Set the --name for the new OS window
+    os_window_name myname
     # Change the OS window state to normal, fullscreen, maximized or minimized
     os_window_state normal
     launch sh
@@ -176,12 +180,30 @@ option in :file:`kitty.conf`. An example, showing all available commands:
     focus_os_window
     launch emacs
 
+    # Create a complex layout using multiple splits. Creates two columns of
+    # windows with two windows in each column. The windows in the first column are
+    # split 50:50. In the second column the windows are not evenly split.
+    new_tab complex tab
+    layout splits
+    # First window, set a user variable on it so we can focus it later
+    launch --var window=first
+    # Create the second column by splitting the first window vertically
+    launch --location=vsplit
+    # Create the third window in the second column by splitting the second window horizontally
+    # Make it take 40% of the height instead of 50%
+    launch --location=hsplit --bias=40
+    # Go back to focusing the first window, so that we can split it
+    focus_matching_window var:window=first
+    # Create the final window in the first column
+    launch --location=hsplit
+
+
 .. note::
     The :doc:`launch <launch>` command when used in a session file cannot create
     new OS windows, or tabs.
 
 .. note::
-   Environment variables of the for :code:`${NAME}` or :code:`$NAME` are
+   Environment variables of the form :code:`${NAME}` or :code:`$NAME` are
    expanded in the session file, except in the *arguments* (not options) to the
    launch command.
 
@@ -224,9 +246,7 @@ All these actions can be customized in :file:`kitty.conf` as described
 
 You can also customize what happens when clicking on :term:`hyperlinks` in
 kitty, having it open files in your editor, download remote files, open things
-in your browser, etc.
-
-For details, see :doc:`here <open_actions>`.
+in your browser, etc. For details, see :doc:`here <open_actions>`.
 
 .. toctree::
    :hidden:

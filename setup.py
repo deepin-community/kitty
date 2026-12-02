@@ -279,6 +279,12 @@ def libcrypto_flags() -> Tuple[List[str], List[str]]:
     return cflags, ldflags
 
 
+@lru_cache(maxsize=2)
+def xxhash_flags() -> tuple[list[str], list[str]]:
+    return pkg_config('libxxhash', '--cflags-only-I'), pkg_config('libxxhash', '--libs')
+
+
+
 def at_least_version(package: str, major: int, minor: int = 0) -> None:
     q = f'{major}.{minor}'
     if subprocess.run([PKGCONFIG, package, f'--atleast-version={q}']
@@ -494,12 +500,14 @@ def init_env(
     env_cflags = shlex.split(os.environ.get('CFLAGS', ''))
     env_cppflags = shlex.split(os.environ.get('CPPFLAGS', ''))
     env_ldflags = shlex.split(os.environ.get('LDFLAGS', ''))
+    # Newer clang does not use -fno-plt leading to an error
+    no_plt = '-fno-plt' if test_compile(cc, '-fno-plt', '-Werror') else ''
 
     cflags_ = os.environ.get(
         'OVERRIDE_CFLAGS', (
             f'-Wextra {float_conversion} -Wno-missing-field-initializers -Wall -Wstrict-prototypes {std}'
             f' {werror} {optimize} {sanitize_flag} -fwrapv {stack_protector} {missing_braces}'
-            f' -pipe -fvisibility=hidden -fno-plt'
+            f' -pipe -fvisibility=hidden {no_plt}'
         )
     )
     cflags = shlex.split(cflags_) + shlex.split(
@@ -589,6 +597,8 @@ def init_env(
         ccver=ccver, ldpaths=ldpaths, vcs_rev=vcs_rev,
     )
     ans.has_copy_file_range = bool(has_copy_file_range)
+    if ans.compiler_type is CompilerType.gcc:
+        cflags.append('-Wno-packed-bitfield-compat')
     if verbose:
         print(ans.cc_version_string.strip())
         print('Detected:', ans.compiler_type)
@@ -606,9 +616,11 @@ def kitty_env(args: Options) -> Env:
     ans.secondary_version = version[1]
     ans.xt_version = '.'.join(map(str, version))
 
+    xxhash = xxhash_flags()
     at_least_version('harfbuzz', 1, 5)
     cflags.extend(pkg_config('libpng', '--cflags-only-I'))
     cflags.extend(pkg_config('lcms2', '--cflags-only-I'))
+    cflags.extend(xxhash[0])
     # simde doesnt come with pkg-config files but some Linux distros add
     # them and on macOS when building with homebrew it is required
     with suppress(SystemExit, subprocess.CalledProcessError):
@@ -618,6 +630,7 @@ def kitty_env(args: Options) -> Env:
     if is_macos:
         platform_libs = [
             '-framework', 'Carbon', '-framework', 'CoreText', '-framework', 'CoreGraphics',
+            '-framework', 'AudioToolbox',
         ]
         test_program_src = '''#include <UserNotifications/UserNotifications.h>
         int main(void) { return 0; }\n'''
@@ -626,20 +639,21 @@ def kitty_env(args: Options) -> Env:
         if user_notifications_framework:
             platform_libs.extend(shlex.split(user_notifications_framework))
         else:
-            cppflags.append('-DKITTY_USE_DEPRECATED_MACOS_NOTIFICATION_API')
+            raise SystemExit('UserNotifications framework missing')
         # Apple deprecated OpenGL in Mojave (10.14) silence the endless
         # warnings about it
         cppflags.append('-DGL_SILENCE_DEPRECATION')
     else:
-        cflags.extend(pkg_config('fontconfig', '--cflags-only-I'))
+        cflags.extend(pkg_config('cairo-fc', '--cflags-only-I'))
         platform_libs = []
+        platform_libs.extend(pkg_config('cairo-fc', '--libs'))
     cflags.extend(pkg_config('harfbuzz', '--cflags-only-I'))
     platform_libs.extend(pkg_config('harfbuzz', '--libs'))
     pylib = get_python_flags(args, cflags)
     gl_libs = ['-framework', 'OpenGL'] if is_macos else pkg_config('gl', '--libs')
     libpng = pkg_config('libpng', '--libs')
     lcms2 = pkg_config('lcms2', '--libs')
-    ans.ldpaths += pylib + platform_libs + gl_libs + libpng + lcms2 + libcrypto_ldflags
+    ans.ldpaths += pylib + platform_libs + gl_libs + libpng + lcms2 + libcrypto_ldflags + xxhash[1]
     if is_macos:
         ans.ldpaths.extend('-framework Cocoa'.split())
     elif not is_openbsd:
@@ -837,7 +851,7 @@ def parallel_run(items: List[Command]) -> None:
             if verbose:
                 print(' '.join(compile_cmd.cmd))
             elif isatty:
-                print(f'\r\x1b[K[{num}/{total}] {compile_cmd.desc}', end='')
+                print(f'\r\x1b[K[{num}/{total}] {compile_cmd.desc}', end='')  # ]]
             else:
                 print(f'[{num}/{total}] {compile_cmd.desc}', flush=True)
             printed = True
@@ -851,6 +865,38 @@ def parallel_run(items: List[Command]) -> None:
     if failed:
         print(failed.desc)
         run_tool(list(failed.cmd))
+
+
+def add_builtin_fonts(args: Options) -> None:
+    fonts_dir = os.path.join(src_base, 'fonts')
+    os.makedirs(fonts_dir, exist_ok=True)
+
+    for psname, (filename, human_name) in {
+        'SymbolsNFM': ('SymbolsNerdFontMono-Regular.ttf', 'Symbols NERD Font Mono')
+    }.items():
+        dest = os.path.join(fonts_dir, filename)
+        if os.path.exists(dest):
+            continue
+        font_file = ''
+        if is_macos:
+            for candidate in (os.path.expanduser('~/Library/Fonts'), '/Library/Fonts', '/System/Library/Fonts', '/Network/Library/Fonts'):
+                q = os.path.join(candidate, filename)
+                if os.path.exists(q):
+                    font_file = q
+                    break
+        else:
+            lines = subprocess.check_output([
+                'fc-match', '--format', '%{file}\n%{postscriptname}', f'term:postscriptname={psname}', 'file', 'postscriptname']).decode().splitlines()
+            if len(lines) != 2:
+                raise SystemExit(f'fc-match returned unexpected output: {lines}')
+            if lines[1] != psname:
+                raise SystemExit(f'The font {human_name!r} was not found on your system, please install it')
+            font_file = lines[0]
+        if not font_file:
+            raise SystemExit(f'The font {human_name!r} was not found on your system, please install it')
+        print(f'Copying {human_name!r} from {font_file}')
+        shutil.copy(font_file, dest)
+        os.chmod(dest, 0o644)
 
 
 def compile_c_extension(
@@ -982,8 +1028,9 @@ def compile_kittens(args: Options) -> None:
         headers = list_files(os.path.join('kittens', kitten, '*.h')) + list(extra_headers)
         return kitten, sources, headers, f'kittens/{kitten}/{output}', includes, libraries
 
+    xxhash = xxhash_flags()
     for kitten, sources, all_headers, dest, includes, libraries in (
-        files('transfer', 'rsync', libraries=pkg_config('libxxhash', '--libs'), includes=pkg_config('libxxhash', '--cflags-only-I')),
+        files('transfer', 'rsync', libraries=xxhash[1], includes=xxhash[0]),
     ):
         final_env = kenv.copy()
         final_env.cflags.extend(includes)
@@ -1093,6 +1140,7 @@ def build(args: Options, native_optimizations: bool = True, call_init: bool = Tr
     )
     compile_glfw(args.compilation_database, args.build_dsym)
     compile_kittens(args)
+    add_builtin_fonts(args)
 
 
 def safe_makedirs(path: str) -> None:
@@ -1137,7 +1185,11 @@ def build_static_kittens(
     if not go:
         raise SystemExit('The go tool was not found on this system. Install Go')
     required_go_version = subprocess.check_output([go] + 'list -f {{.GoVersion}} -m'.split(), env=dict(os.environ, GO111MODULE="on")).decode().strip()
-    current_go_version = subprocess.check_output([go, 'version']).decode().strip().split()[2][2:]
+    go_version_raw = subprocess.check_output([go, 'version']).decode().strip().split()
+    if go_version_raw[2] != "devel":
+        current_go_version = go_version_raw[2][2:]
+    else:
+        current_go_version = go_version_raw[3][2:]
     if parse_go_version(required_go_version) > parse_go_version(current_go_version):
         raise SystemExit(f'The version of go on this system ({current_go_version}) is too old. go >= {required_go_version} is needed')
     if not for_platform:
@@ -1203,6 +1255,30 @@ def build_static_binaries(args: Options, launcher_dir: str) -> None:
             build_static_kittens(args, launcher_dir, args.dir_for_static_binaries, for_platform=(os_, arch))
 
 
+@lru_cache(2)
+def kitty_cli_boolean_options() -> Tuple[str, ...]:
+    with open(os.path.join(src_base, 'kitty/cli.py')) as f:
+        raw = f.read()
+    m = re.search(r"^\s*OPTIONS = '''(.+?)'''", raw, flags=re.MULTILINE | re.DOTALL)
+    assert m is not None
+    ans: List[str] = []
+    in_option: List[str] = []
+    prev_line_was_blank = False
+    for line in m.group(1).splitlines():
+        if in_option:
+            is_blank = not line.strip()
+            if is_blank:
+                if prev_line_was_blank:
+                    in_option = []
+            prev_line_was_blank = is_blank
+            if line.startswith('type=bool-'):
+                ans.extend(x.lstrip('-') for x in in_option)
+        else:
+            if line.startswith('-'):
+                in_option = line.strip().split()
+    return tuple(ans)
+
+
 def build_launcher(args: Options, launcher_dir: str = '.', bundle_type: str = 'source') -> None:
     werror = '' if args.ignore_compiler_warnings else '-pedantic-errors -Werror'
     cflags = f'-Wall {werror} -fpie'.split()
@@ -1260,7 +1336,9 @@ def build_launcher(args: Options, launcher_dir: str = '.', bundle_type: str = 's
     os.makedirs(launcher_dir, exist_ok=True)
     os.makedirs(build_dir, exist_ok=True)
     objects = []
-    for src in ('kitty/launcher/main.c',):
+    cppflags.append('-DKITTY_CLI_BOOL_OPTIONS=" ' + ' '.join(kitty_cli_boolean_options()) + ' "')
+    cppflags.append('-DKITTY_VERSION="' + '.'.join(map(str, version)) + '"')
+    for src in ('kitty/launcher/main.c', 'kitty/launcher/single-instance.c'):
         obj = os.path.join(build_dir, src.replace('/', '-').replace('.c', '.o'))
         objects.append(obj)
         cmd = env.cc + cppflags + cflags + ['-c', src, '-o', obj]
@@ -1371,6 +1449,11 @@ StartupNotify=true
 Exec=kitty
 Icon=kitty
 Categories=System;TerminalEmulator;
+X-TerminalArgExec=--
+X-TerminalArgTitle=--title
+X-TerminalArgAppId=--class
+X-TerminalArgDir=--working-directory
+X-TerminalArgHold=--hold
 ''')
     with open(os.path.join(deskdir, 'kitty-open.desktop'), 'w') as f:
         f.write(
@@ -1528,7 +1611,7 @@ def macos_info_plist() -> bytes:
         NSHumanReadableCopyright=time.strftime('Copyright %Y, Kovid Goyal'),
         CFBundleGetInfoString='kitty - The fast, feature-rich, GPU based terminal emulator. https://sw.kovidgoyal.net/kitty/',
         # Operating System Version
-        LSMinimumSystemVersion='10.12.0',
+        LSMinimumSystemVersion='11.0.0',
         # Categorization
         CFBundlePackageType='APPL',
         CFBundleSignature='????',
@@ -1683,6 +1766,7 @@ def package(args: Options, bundle_type: str, do_build_all: bool = True) -> None:
     shutil.copy2('logo/beam-cursor.png', os.path.join(libdir, 'logo'))
     shutil.copy2('logo/beam-cursor@2x.png', os.path.join(libdir, 'logo'))
     shutil.copytree('shell-integration', os.path.join(libdir, 'shell-integration'), dirs_exist_ok=True)
+    shutil.copytree('fonts', os.path.join(libdir, 'fonts'), dirs_exist_ok=True)
     allowed_extensions = frozenset('py glsl so'.split())
 
     def src_ignore(parent: str, entries: Iterable[str]) -> List[str]:
@@ -1702,7 +1786,7 @@ def package(args: Options, bundle_type: str, do_build_all: bool = True) -> None:
             return raw
         tname = type(defval).__name__
         if tname == 'frozenset':
-            tname = 'typing.FrozenSet[str]'
+            tname = 'frozenset[str]'
         prefix = f'{name}: {tname} ='
         nraw = raw.replace(f'{prefix} {defval!r}', f'{prefix} {val!r}', 1)
         if nraw == raw:
@@ -1761,7 +1845,7 @@ def clean(for_cross_compile: bool = False) -> None:
     safe_remove(
         'build', 'compile_commands.json', 'link_commands.json',
         'linux-package', 'kitty.app', 'asan-launcher',
-        'kitty-profile')
+        'kitty-profile')  # no fonts as that is not generated by build
     if not for_cross_compile:
         safe_remove('docs/generated')
     clean_launcher_dir('kitty/launcher')
@@ -1996,7 +2080,7 @@ def build_dep() -> None:
     p.add_argument(
         '--platform',
         default=Options.platform,
-        choices='all macos linux linux-32 linux-arm64 linux-64'.split(),
+        choices='all macos linux linux-arm64 linux-64'.split(),
         help='Platforms to build the dep for'
     )
     p.add_argument(
@@ -2008,7 +2092,6 @@ def build_dep() -> None:
     args = p.parse_args(sys.argv[2:], namespace=Options())
     linux_platforms = [
         ['linux', '--arch=64'],
-        ['linux', '--arch=32'],
         ['linux', '--arch=arm64'],
     ]
     if args.platform == 'all':

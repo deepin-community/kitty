@@ -6,86 +6,136 @@
  */
 
 #include "glyph-cache.h"
-#include "kitty-uthash.h"
-
-
-typedef struct SpritePosItem {
-    SpritePositionHead
-    UT_hash_handle hh;
+typedef struct SpritePosKey {
+    glyph_index ligature_index, count, cell_count, keysz_in_bytes;
+    uint8_t scale, subscale, multicell_y, vertical_align;
     glyph_index key[];
-} SpritePosItem;
+} SpritePosKey;
+static_assert(sizeof(SpritePosKey) == sizeof(glyph_index) * 4 + sizeof(uint8_t) * 4, "Fix the ordering of SpritePosKey");
 
-static glyph_index *scratch = NULL;
-static unsigned scratch_sz = 0;
+#define NAME sprite_pos_map
+#define KEY_TY const SpritePosKey*
+#define VAL_TY SpritePosition*
+static uint64_t sprite_pos_map_hash(KEY_TY key);
+#define HASH_FN sprite_pos_map_hash
+static bool sprite_pos_map_cmpr(KEY_TY a, KEY_TY b);
+#define CMPR_FN sprite_pos_map_cmpr
+#define MA_NAME Key
+#define MA_BLOCK_SIZE 16u
+static_assert(MA_BLOCK_SIZE > sizeof(SpritePosKey) + 2, "increase arena block size");
+#define MA_ARENA_NUM_BLOCKS (2048u / MA_BLOCK_SIZE)
+#include "arena.h"
+#define MA_NAME Val
+#define MA_BLOCK_SIZE sizeof(VAL_TY)
+#define MA_ARENA_NUM_BLOCKS (2048u / MA_BLOCK_SIZE)
+#include "arena.h"
 
 
-void
-free_glyph_cache_global_resources(void) {
-    free(scratch);
-    scratch = NULL; scratch_sz = 0;
+#include "kitty-verstable.h"
+
+static uint64_t
+sprite_pos_map_hash(const SpritePosKey *key) {
+    return vt_hash_bytes(key, key->keysz_in_bytes + sizeof(SpritePosKey));
+}
+
+static bool
+sprite_pos_map_cmpr(const SpritePosKey *a, const SpritePosKey *b) {
+    return a->keysz_in_bytes == b->keysz_in_bytes && memcmp(a, b, a->keysz_in_bytes + sizeof(SpritePosKey)) == 0;
 }
 
 
-static unsigned
-key_size_for_glyph_count(unsigned count) { return count + 3; }
+typedef struct HashTable {
+    sprite_pos_map table;
+    KeyMonotonicArena keys;
+    ValMonotonicArena vals;
+    struct { SpritePosKey *key; size_t capacity; } scratch;
+} HashTable;
 
+SPRITE_POSITION_MAP_HANDLE
+create_sprite_position_hash_table(void) {
+    HashTable *ans = calloc(1, sizeof(HashTable));
+    if (ans) vt_init(&ans->table);
+    return (SPRITE_POSITION_MAP_HANDLE)ans;
+}
 
 SpritePosition*
-find_or_create_sprite_position(SpritePosition **head_, glyph_index *glyphs, glyph_index count, glyph_index ligature_index, glyph_index cell_count, bool *created) {
-    SpritePosItem **head = (SpritePosItem**)head_, *p;
-    const unsigned key_sz = key_size_for_glyph_count(count);
-    if (key_sz > scratch_sz) {
-        scratch = realloc(scratch, sizeof(glyph_index) * (key_sz + 16));
-        if (!scratch) return NULL;
-        scratch_sz = key_sz + 16;
+find_or_create_sprite_position(
+    SPRITE_POSITION_MAP_HANDLE map_, glyph_index *glyphs, glyph_index count, glyph_index ligature_index, glyph_index cell_count,
+    uint8_t scale, uint8_t subscale, uint8_t multicell_y, uint8_t vertical_align, bool *created
+) {
+    HashTable *ht = (HashTable*)map_;
+    sprite_pos_map *map = &ht->table;
+    const size_t keysz_in_bytes = count * sizeof(glyph_index);
+    if (!ht->scratch.key || keysz_in_bytes > ht->scratch.capacity) {
+        const size_t newsz = sizeof(ht->scratch.key[0]) + keysz_in_bytes + 64;
+        ht->scratch.key = realloc(ht->scratch.key, newsz);
+        if (!ht->scratch.key) { ht->scratch.capacity = 0; return NULL; }
+        ht->scratch.capacity = newsz - sizeof(ht->scratch.key[0]);
+        memset(ht->scratch.key, 0, newsz);
     }
-    const unsigned key_sz_bytes = key_sz * sizeof(glyph_index);
-    scratch[0] = count; scratch[1] = ligature_index; scratch[2] = cell_count;
-    memcpy(scratch + 3, glyphs, count * sizeof(glyph_index));
-    HASH_FIND(hh, *head, scratch, key_sz_bytes, p);
-    if (p) { *created = false; return (SpritePosition*)p; }
+#define scratch ht->scratch.key
+    scratch->keysz_in_bytes = keysz_in_bytes;
+    scratch->count = count; scratch->ligature_index = ligature_index; scratch->cell_count = cell_count;
+    scratch->scale = scale; scratch->subscale = subscale; scratch->multicell_y = multicell_y; scratch->vertical_align = vertical_align;
+    memcpy(scratch->key, glyphs, keysz_in_bytes);
+    sprite_pos_map_itr n = vt_get(map, scratch);
+    if (!vt_is_end(n)) { *created = false; return n.data->val; }
 
-    p = calloc(1, sizeof(SpritePosItem) + key_sz_bytes);
-    if (!p) return NULL;
-    memcpy(p->key, scratch, key_sz_bytes);
-    HASH_ADD(hh, *head, key, key_sz_bytes, p);
+    SpritePosKey *key = Key_get(&ht->keys, sizeof(SpritePosKey) + scratch->keysz_in_bytes);
+    if (!key) return NULL;
+    SpritePosition *val = Val_get(&ht->vals, sizeof(SpritePosition));
+    if (!val) return NULL;
+    memcpy(key, scratch, sizeof(scratch[0]) + scratch->keysz_in_bytes);
+    if (vt_is_end(vt_insert(map, key, val))) return NULL;
     *created = true;
-    return (SpritePosition*)p;
+    return val;
+#undef scratch
 }
 
 void
-free_sprite_position_hash_table(SpritePosition **head_) {
-    SpritePosItem **head = (SpritePosItem**)head_, *s, *tmp;
-    HASH_ITER(hh, *head, s, tmp) {
-        HASH_DEL(*head, s);
-        free(s);
+free_sprite_position_hash_table(SPRITE_POSITION_MAP_HANDLE *map) {
+    HashTable **mapref = (HashTable**)map;
+    if (*mapref) {
+        vt_cleanup(&mapref[0]->table);
+        Key_free_all(&mapref[0]->keys);
+        Val_free_all(&mapref[0]->vals);
+        free(mapref[0]->scratch.key);
+        free(mapref[0]); mapref[0] = NULL;
     }
 }
 
-typedef struct GlyphPropertiesItem {
-    GlyphPropertiesHead
-    UT_hash_handle hh;
-    unsigned key;
-} GlyphPropertiesItem;
 
+#define NAME glyph_props_map
+#define KEY_TY glyph_index
+#define VAL_TY GlyphProperties
+#include "kitty-verstable.h"
 
-GlyphProperties*
-find_or_create_glyph_properties(GlyphProperties **head_, unsigned glyph) {
-    GlyphPropertiesItem **head = (GlyphPropertiesItem**)head_, *p;
-    HASH_FIND_INT(*head, &glyph, p);
-    if (p) return (GlyphProperties*)p;
-    p = calloc(1, sizeof(GlyphPropertiesItem));
-    if (!p) return NULL;
-    p->key = glyph;
-    HASH_ADD_INT(*head, key, p);
-    return (GlyphProperties*)p;
+GLYPH_PROPERTIES_MAP_HANDLE
+create_glyph_properties_hash_table(void) {
+    glyph_props_map *ans = calloc(1, sizeof(glyph_props_map));
+    if (ans) vt_init(ans);
+    return (GLYPH_PROPERTIES_MAP_HANDLE)ans;
 }
 
+GlyphProperties
+find_glyph_properties(GLYPH_PROPERTIES_MAP_HANDLE map_, glyph_index glyph) {
+    glyph_props_map *map = (glyph_props_map*)map_;
+    glyph_props_map_itr n = vt_get(map, glyph);
+    if (vt_is_end(n)) return (GlyphProperties){0};
+    return n.data->val;
+}
+
+bool
+set_glyph_properties(GLYPH_PROPERTIES_MAP_HANDLE map_, glyph_index glyph, GlyphProperties val) {
+    glyph_props_map *map = (glyph_props_map*)map_;
+    return !vt_is_end(vt_insert(map, glyph, val));
+}
+
+
 void
-free_glyph_properties_hash_table(GlyphProperties **head_) {
-    GlyphPropertiesItem **head = (GlyphPropertiesItem**)head_, *s, *tmp;
-    HASH_ITER(hh, *head, s, tmp) {
-        HASH_DEL(*head, s);
-        free(s);
+free_glyph_properties_hash_table(GLYPH_PROPERTIES_MAP_HANDLE *map_) {
+    glyph_props_map **mapref = (glyph_props_map**)map_;
+    if (*mapref) {
+        vt_cleanup(*mapref); free(*mapref); *mapref = NULL;
     }
 }

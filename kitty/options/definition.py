@@ -7,6 +7,7 @@ import string
 
 from kitty.conf.types import Action, Definition
 from kitty.constants import website_url
+from kitty.options.utils import pointer_shape_names
 
 definition = Definition(
     'kitty',
@@ -32,29 +33,21 @@ kitty has very powerful font management. You can configure individual font faces
 and even specify special fonts for particular characters.
 ''')
 
-opt('font_family', 'monospace',
+opt('font_family', 'monospace', option_type='parse_font_spec',
     long_text='''
 You can specify different fonts for the bold/italic/bold-italic variants.
-To get a full list of supported fonts use the ``kitty +list-fonts`` command.
-By default they are derived automatically, by the OSes font system. When
-:opt:`bold_font` or :opt:`bold_italic_font` is set to :code:`auto` on macOS, the
-priority of bold fonts is semi-bold, bold, heavy. Setting them manually is
-useful for font families that have many weight variants like Book, Medium,
-Thick, etc.
-For example::
-
-    font_family      Operator Mono Book
-    bold_font        Operator Mono Medium
-    italic_font      Operator Mono Book Italic
-    bold_italic_font Operator Mono Medium Italic
+The easiest way to select fonts is to run the ``kitten choose-fonts`` command
+which will present a nice UI for you to select the fonts you want with previews
+and support for selecting variable fonts and font features. If you want to learn
+to select fonts manually, read the :ref:`font specification syntax <font_spec_syntax>`.
 '''
     )
 
-opt('bold_font', 'auto')
+opt('bold_font', 'auto', option_type='parse_font_spec')
 
-opt('italic_font', 'auto')
+opt('italic_font', 'auto', option_type='parse_font_spec')
 
-opt('bold_italic_font', 'auto')
+opt('bold_italic_font', 'auto', option_type='parse_font_spec')
 
 opt('font_size', '11.0',
     option_type='to_font_size', ctype='double',
@@ -132,12 +125,13 @@ Note that this refers to programming ligatures, typically implemented using the
 '''
     )
 
-opt('+font_features', 'none',
-    option_type='font_features',
-    add_to_default=False,
-    long_text='''
-Choose exactly which OpenType features to enable or disable. This is useful as
-some fonts might have features worthwhile in a terminal. For example, Fira Code
+opt('+font_features', 'none', option_type='font_features', ctype='!font_features',
+    add_to_default=False, long_text='''
+Choose exactly which OpenType features to enable or disable. Note that for the
+main fonts, features can be specified when selecting the font using the choose-fonts kitten.
+This setting is useful for fallback fonts.
+
+Some fonts might have features worthwhile in a terminal. For example, Fira Code
 includes a discretionary feature, :code:`zero`, which in that font changes the
 appearance of the zero (0), to make it more easily distinguishable from Ø. Fira
 Code also includes other discretionary features known as Stylistic Sets which
@@ -154,19 +148,8 @@ feature in the italic font but not in the regular font.
 On Linux, font features are first read from the FontConfig database and then
 this option is applied, so they can be configured in a single, central place.
 
-To get the PostScript name for a font, use ``kitty +list-fonts --psnames``:
-
-.. code-block:: sh
-
-    $ kitty +list-fonts --psnames | grep Fira
-    Fira Code
-    Fira Code Bold (FiraCode-Bold)
-    Fira Code Light (FiraCode-Light)
-    Fira Code Medium (FiraCode-Medium)
-    Fira Code Regular (FiraCode-Regular)
-    Fira Code Retina (FiraCode-Retina)
-
-The part in brackets is the PostScript name.
+To get the PostScript name for a font, use the ``fc-scan file.ttf`` command on Linux
+or the `Font Book tool on macOS <https://apple.stackexchange.com/questions/79875/how-can-i-get-the-postscript-name-of-a-ttf-font-installed-in-os-x>`__.
 
 Enable alternate zero and oldstyle numerals::
 
@@ -217,7 +200,7 @@ might cause rendering artifacts, so use with care.
 ''')
 
 opt('box_drawing_scale', '0.001, 1, 1.5, 2',
-    option_type='box_drawing_scale',
+    option_type='box_drawing_scale', ctype='!box_drawing_scale',
     long_text='''
 The sizes of the lines used for the box drawing Unicode characters. These values
 are in pts. They will be scaled by the monitor DPI to arrive at a pixel value.
@@ -226,15 +209,28 @@ lines.
 '''
     )
 
-opt('undercurl_style', 'thin-sparse',
+opt('undercurl_style', 'thin-sparse', ctype='undercurl_style',
     choices=('thin-sparse', 'thin-dense', 'thick-sparse', 'thick-dense'),
     long_text='''
 The style with which undercurls are rendered. This option takes the form
 :code:`(thin|thick)-(sparse|dense)`. Thin and thick control the thickness of the
 undercurl. Sparse and dense control how often the curl oscillates. With sparse
-the curl will peak once per character, with dense twice.
+the curl will peak once per character, with dense twice. Changing this
+option dynamically via reloading the config or remote control is undefined.
 '''
     )
+
+
+opt('underline_exclusion', '1', option_type='underline_exclusion', ctype='!underline_exclusion', long_text='''
+By default kitty renders gaps in underlines when they overlap with descenders
+(the parts of letters below the baseline, such as for y, q, p etc.). This option
+controls the thickness of the gaps. It can be either a unitless number in which
+case it is a fraction of the underline thickness as specified in the font or
+it can have a suffix of :code:`px` for pixels or :code:`pt` for points. Set to zero
+to disable the gaps. Changing this option dynamically via reloading the config or remote
+control is undefined.
+''')
+
 
 opt('text_composition_strategy', 'platform',
     ctype='!text_composition_strategy',
@@ -269,33 +265,44 @@ Then adjust the second parameter until it looks good. Then switch to a light the
 and adjust the first parameter until the perceived thickness matches the dark theme.
 ''')
 
-opt('text_fg_override_threshold', 0, option_type='float', long_text='''
-The minimum accepted difference in luminance between the foreground and background
-color, below which kitty will override the foreground color. It is percentage
-ranging from :code:`0` to :code:`100`. If the difference in luminance of the
+opt('text_fg_override_threshold', '0', option_type='text_fg_override_threshold', long_text='''
+A setting to prevent low contrast between foreground and background colors.
+Useful when working with applications that use colors that do not contrast
+well with your preferred color scheme. The default value is :code:`0`, which means no color overriding is performed.
+There are two modes of operation:
+
+A value with the suffix :code:`ratio` represents the minimum accepted contrast ratio between the foreground and background color.
+Possible values range from :code:`0.0 ratio` to :code:`21.0 ratio`.
+For example, to meet :link:`WCAG level AA <https://en.wikipedia.org/wiki/Web_Content_Accessibility_Guidelines>`
+a value of :code:`4.5 ratio` can be provided.
+The algorithm is implemented using :link:`HSLuv <https://www.hsluv.org/>` which enables it to change
+the perceived lightness of a color just as much as needed without really changing its hue and saturation.
+
+A value with the suffix :code:`%` represents the minimum accepted difference in luminance
+between the foreground and background color, below which kitty will override the foreground color.
+It is percentage ranging from :code:`0 %` to :code:`100 %`. If the difference in luminance of the
 foreground and background is below this threshold, the foreground color will be set
-to white if the background is dark or black if the background is light. The default
-value is :code:`0`, which means no overriding is performed. Useful when working with applications
-that use colors that do not contrast well with your preferred color scheme.
+to white if the background is dark or black if the background is light.
 
 WARNING: Some programs use characters (such as block characters) for graphics
 display and may expect to be able to set the foreground and background to the
-same color (or similar colors).  If you see unexpected stripes, dots, lines,
+same color (or similar colors). If you see unexpected stripes, dots, lines,
 incorrect color, no color where you expect color, or any kind of graphic
 display problem try setting :opt:`text_fg_override_threshold` to :code:`0` to
-see if this is the cause of the problem.
+see if this is the cause of the problem or consider using the :code:`ratio` mode of operation
+described above instead of the :code:`%` mode of operation.
 ''')
 
 egr()  # }}}
 
 
 # cursor {{{
-agr('cursor', 'Cursor customization')
+agr('cursor', 'Text cursor customization')
 
 opt('cursor', '#cccccc',
     option_type='to_color_or_none',
     long_text='''
-Default cursor color. If set to the special value :code:`none` the cursor will
+Default text cursor color. If set to the special value :code:`none` the cursor will
 be rendered with a "reverse video" effect. Its color will be the color of the
 text in the cell it is over and the text will be rendered with the background
 color of the cell. Note that if the program running in the terminal sets a
@@ -333,7 +340,7 @@ cursor shape to :code:`beam` at shell prompts. You can avoid this by setting
 opt('cursor_shape_unfocused', 'hollow', option_type='to_cursor_unfocused_shape', ctype='int', long_text='''
 Defines the text cursor shape when the OS window is not focused. The unfocused
 cursor shape can be one of :code:`block`, :code:`beam`, :code:`underline`,
-:code:`hollow`.
+:code:`hollow` and :code:`unchanged` (leave the cursor shape as it is).
 ''')
 
 opt('cursor_beam_thickness', '1.5',
@@ -346,12 +353,17 @@ opt('cursor_underline_thickness', '2.0',
     long_text='The thickness of the underline cursor (in pts).'
     )
 
-opt('cursor_blink_interval', '-1',
-    option_type='float', ctype='time',
-    long_text='''
+opt('cursor_blink_interval', '-1', option_type='cursor_blink_interval', ctype='!cursor_blink_interval', long_text='''
 The interval to blink the cursor (in seconds). Set to zero to disable blinking.
 Negative values mean use system default. Note that the minimum interval will be
-limited to :opt:`repaint_delay`.
+limited to :opt:`repaint_delay`. You can also animate the cursor blink by specifying
+an :term:`easing function`. For example, setting this to option to :code:`0.5 ease-in-out`
+will cause the cursor blink to be animated over a second, in the first half of the second
+it will go from opaque to transparent and then back again over the next half. You can specify
+different easing functions for the two halves, for example: :code:`-1 linear ease-out`. kitty
+supports all the :link:`CSS easing functions <https://developer.mozilla.org/en-US/docs/Web/CSS/easing-function>`.
+Note that turning on animations uses extra power as it means the screen is redrawn multiple times
+per blink interval. See also, :opt:`cursor_stop_blinking_after`.
 '''
     )
 
@@ -363,8 +375,48 @@ inactivity. Set to zero to never stop blinking.
 '''
     )
 
-egr()  # }}}
+opt('cursor_trail', '0',
+    option_type='positive_int', ctype='time-ms',
+    long_text='''
+Set this to a value larger than zero to enable a "cursor trail" animation.
+This is an animation that shows a "trail" following the movement of the text cursor.
+It makes it easy to follow large cursor jumps and makes for a cool visual effect
+of the cursor zooming around the screen. The actual value of this option
+controls when the animation is triggered. It is a number of milliseconds. The
+trail animation only follows cursors that have stayed in their position for longer
+than the specified number of milliseconds. This prevents trails from appearing
+for cursors that rapidly change their positions during UI updates in complex applications.
+See :opt:`cursor_trail_decay` to control the animation speed and :opt:`cursor_trail_start_threshold`
+to control when a cursor trail is started.
+'''
+    )
 
+opt('cursor_trail_decay', '0.1 0.4',
+    option_type='cursor_trail_decay',
+    ctype='!cursor_trail_decay',
+    long_text='''
+Controls the decay times for the cursor trail effect when the :opt:`cursor_trail`
+is enabled. This option accepts two positive float values specifying the
+fastest and slowest decay times in seconds. The first value corresponds to the
+fastest decay time (minimum), and the second value corresponds to the slowest
+decay time (maximum). The second value must be equal to or greater than the
+first value. Smaller values result in a faster decay of the cursor trail.
+Adjust these values to control how quickly the cursor trail fades away.
+''',
+    )
+
+opt('cursor_trail_start_threshold', '2',
+    option_type='positive_int', ctype='int',
+    long_text='''
+Set the distance threshold for starting the cursor trail. This option accepts a
+positive integer value that represents the minimum number of cells the
+cursor must move before the trail is started. When the cursor moves less than
+this threshold, the trail is skipped, reducing unnecessary cursor trail
+animation.
+'''
+    )
+
+egr()  # }}}
 
 # scrollback {{{
 agr('scrollback', 'Scrollback')
@@ -534,7 +586,8 @@ opt('underline_hyperlinks', 'hover', choices=('hover', 'always', 'never'),
     ctype='underline_hyperlinks', long_text='''
 Control how hyperlinks are underlined. They can either be underlined on mouse
 :code:`hover`, :code:`always` (i.e. permanently underlined) or :code:`never` which means
-that kitty will not apply any underline styling to hyperlinks.
+that kitty will not apply any underline styling to hyperlinks. Note that the value of :code:`always`
+only applies to real (OSC 8) hyperlinks not text that is detected to be a URL on mouse hover.
 Uses the :opt:`url_style` and :opt:`url_color` settings for the underline style. Note
 that reloading the config and changing this value to/from :code:`always` will only
 affect text subsequently received by kitty.
@@ -560,6 +613,17 @@ including websites open in your browser can read the contents of the system
 clipboard.
 '''
     )
+
+opt('clear_selection_on_clipboard_loss', 'no', option_type='to_bool', long_text='''
+When the contents of the clipboard no longer reflect the current selection, clear it.
+This is primarily useful on platforms such as Linux where selecting text automatically
+copies it to a special "primary selection" clipboard or if you have :opt:`copy_on_select`
+set to :code:`clipboard`.
+
+Note that on macOS the system does not provide notifications when the clipboard owner
+is changed, so there, copying to clipboard in a non-kitty application will not clear
+selections even if :opt:`copy_on_select` is enabled.
+''')
 
 opt('paste_actions', 'quote-urls-at-prompt,confirm',
     option_type='paste_actions',
@@ -638,43 +702,6 @@ mouse enters it.
 '''
     )
 
-pointer_shape_names = (
-# start pointer shape names (auto generated by gen-key-constants.py do not edit)
-    'arrow',
-    'beam',
-    'text',
-    'pointer',
-    'hand',
-    'help',
-    'wait',
-    'progress',
-    'crosshair',
-    'cell',
-    'vertical-text',
-    'move',
-    'e-resize',
-    'ne-resize',
-    'nw-resize',
-    'n-resize',
-    'se-resize',
-    'sw-resize',
-    's-resize',
-    'w-resize',
-    'ew-resize',
-    'ns-resize',
-    'nesw-resize',
-    'nwse-resize',
-    'zoom-in',
-    'zoom-out',
-    'alias',
-    'copy',
-    'not-allowed',
-    'no-drop',
-    'grab',
-    'grabbing',
-# end pointer shape names
-)
-
 opt('pointer_shape_when_grabbed', 'arrow',
     choices=pointer_shape_names, ctype='pointer_shape',
     long_text='''
@@ -690,10 +717,9 @@ The default shape of the mouse pointer.
 '''
     )
 
-opt('pointer_shape_when_dragging', 'beam',
-    choices=pointer_shape_names, ctype='pointer_shape',
-    long_text='''
-The default shape of the mouse pointer when dragging across text.
+opt('pointer_shape_when_dragging', 'beam crosshair', option_type='pointer_shape_when_dragging', ctype='!dragging_pointer_shape', long_text='''
+The default shape of the mouse pointer when dragging across text. The optional second value
+sets the shape when dragging in rectangular selection mode.
 '''
     )
 
@@ -910,10 +936,16 @@ The audio bell. Useful to disable it in environments that require silence.
     )
 
 opt('visual_bell_duration', '0.0',
-    option_type='positive_float', ctype='time',
+    option_type='visual_bell_duration', ctype='!visual_bell_duration',
     long_text='''
 The visual bell duration (in seconds). Flash the screen when a bell occurs for
-the specified number of seconds. Set to zero to disable.
+the specified number of seconds. Set to zero to disable. The flash is animated, fading
+in and out over the specified duration. The :term:`easing function` used for the fading can be controlled.
+For example, :code:`2.0 linear` will casuse the flash to fade in and out linearly. The default
+if unspecified is to use :code:`ease-in-out` which fades slowly at the start, middle and end.
+You can specify different easing functions for the fade-in and fade-out parts, like this:
+:code:`2.0 ease-in linear`. kitty
+supports all the :link:`CSS easing functions <https://developer.mozilla.org/en-US/docs/Web/CSS/easing-function>`.
 '''
     )
 
@@ -968,10 +1000,20 @@ MP3 or WAV on macOS (NSSound).
     )
 
 opt('linux_bell_theme', '__custom', ctype='!bell_theme',
-    long_text='The XDG Sound Theme kitty will use to play the bell sound.'
-    ' Defaults to the custom theme name used by GNOME and Budgie, falling back to the default freedesktop theme if it does not exist.'
-    ' This option may be removed if Linux ever provides desktop-agnostic support for setting system sound themes.'
-    )
+    long_text='''
+The XDG Sound Theme kitty will use to play the bell sound.
+Defaults to the custom theme name specified in the
+:link:`XDG Sound theme specification <https://specifications.freedesktop.org/sound-theme-spec/latest/sound_lookup.html>,
+falling back to the default freedesktop theme if it does not exist.
+To change your sound theme desktop wide, create :file:`~/.local/share/sounds/__custom/index.theme` with the contents:
+
+    [Sound Theme]
+
+    Inherits=name-of-the-sound-theme-you-want-to-use
+
+Replace :code:`name-of-the-sound-theme-you-want-to-use` with the actual theme name. Now all compliant applications
+should use sounds from this theme.
+''')
 
 egr()  # }}}
 
@@ -1141,7 +1183,7 @@ corners from clipping text. Or use :code:`titlebar-and-corners`.
 opt('window_logo_path', 'none',
     option_type='config_or_absolute_path', ctype='!window_logo_path',
     long_text='''
-Path to a logo image. Must be in PNG format. Relative paths are interpreted
+Path to a logo image. Must be in PNG/JPEG/WEBP/GIF/TIFF/BMP format. Relative paths are interpreted
 relative to the kitty config directory. The logo is displayed in a corner of
 every kitty window. The position is controlled by :opt:`window_logo_position`.
 Individual windows can be configured to have different logos either using the
@@ -1169,7 +1211,7 @@ faded and one being fully opaque.
 
 opt('window_logo_scale', '0', option_type='window_logo_scale', ctype='!window_logo_scale', long_text='''
 The percentage (0-100] of the window size to which the logo should scale. Using a single
-number means the logo is scaled to that percentage of the shortest window dimension, while preseving
+number means the logo is scaled to that percentage of the shortest window dimension, while preserving
 aspect ratio of the logo image.
 
 Using two numbers means the width and height of the logo are scaled to the respective
@@ -1216,9 +1258,7 @@ Specify your preference as a string of characters.
 '''
     )
 
-opt('confirm_os_window_close', '-1',
-    option_type='int',
-    long_text='''
+opt('confirm_os_window_close', '-1', option_type='confirm_close', long_text='''
 Ask for confirmation when closing an OS window or a tab with at least this
 number of kitty windows in it by window manager (e.g. clicking the window close
 button or pressing the operating system shortcut to close windows) or by the
@@ -1227,10 +1267,11 @@ also applies to requests to quit the entire application (all OS windows, via the
 :ac:`quit` action). Negative values are converted to positive ones, however,
 with :opt:`shell_integration` enabled, using negative values means windows
 sitting at a shell prompt are not counted, only windows where some command is
-currently running. Note that if you want confirmation when closing individual
-windows, you can map the :ac:`close_window_with_confirmation` action.
-'''
-    )
+currently running. You can also have backgrounded jobs prevent closing,
+by adding :code:`count-background` to the setting, for example: :code:`-1 count-background`.
+Note that if you want confirmation when closing individual windows,
+you can map the :ac:`close_window_with_confirmation` action.
+''')
 egr()  # }}}
 
 
@@ -1356,7 +1397,7 @@ A value of zero means that no limit is applied.
 '''
     )
 
-opt('tab_title_template', '"{fmt.fg.red}{bell_symbol}{activity_symbol}{fmt.fg.tab}{title}"',
+opt('tab_title_template', '"{fmt.fg.red}{bell_symbol}{activity_symbol}{fmt.fg.tab}{tab.last_focused_progress_percent}{title}"',
     option_type='tab_title_template',
     long_text='''
 A template to render the tab title. The default just renders the title with
@@ -1377,16 +1418,22 @@ use :code:`{sup.index}`. All data available is:
     The number of window groups (a window group is a window and all of its overlay windows) in the tab.
 :code:`tab.active_wd`
     The working directory of the currently active window in the tab
-    (expensive, requires syscall). Use :code:`active_oldest_wd` to get
+    (expensive, requires syscall). Use :code:`tab.active_oldest_wd` to get
     the directory of the oldest foreground process rather than the newest.
 :code:`tab.active_exe`
     The name of the executable running in the foreground of the currently
     active window in the tab (expensive, requires syscall). Use
-    :code:`active_oldest_exe` for the oldest foreground process.
+    :code:`tab.active_oldest_exe` for the oldest foreground process.
 :code:`max_title_length`
     The maximum title length available.
 :code:`keyboard_mode`
     The name of the current :ref:`keyboard mode <modal_mappings>` or the empty string if no keyboard mode is active.
+:code:`tab.last_focused_progress_percent`
+    If a command running in a window reports the progress for a task, show this progress as a percentage
+    from the most recently focused window in the tab. Empty string if no progress is reported.
+:code:`tab.progress_percent`
+    If a command running in a window reports the progress for a task, show this progress as a percentage
+    from all windows in the tab, averaged. Empty string is no progress is reported.
 
 Note that formatting is done by Python's string formatting machinery, so you can
 use, for instance, :code:`{layout_name[:2].upper()}` to show only the first two
@@ -1395,6 +1442,7 @@ use styling directives, for example:
 ``{fmt.fg.red}red{fmt.fg.tab}normal{fmt.bg._00FF00}greenbg{fmt.bg.tab}``.
 Similarly, for bold and italic:
 ``{fmt.bold}bold{fmt.nobold}normal{fmt.italic}italic{fmt.noitalic}``.
+The 256 eight terminal colors can be used as ``fmt.fg.color0`` through ``fmt.fg.color255``.
 Note that for backward compatibility, if :code:`{bell_symbol}` or
 :code:`{activity_symbol}` are not present in the template, they are prepended to
 it.
@@ -1465,9 +1513,12 @@ opt('background', '#000000',
     option_type='to_color', ctype='color_as_int',
     )
 
-opt('background_opacity', '1.0',
-    option_type='unit_float', ctype='float',
-    long_text='''
+opt(
+    'background_opacity',
+    '1.0',
+    option_type='unit_float',
+    ctype='float',
+    long_text="""
 The opacity of the background. A number between zero and one, where one is
 opaque and zero is fully transparent. This will only work if supported by the
 OS (for instance, when using a compositor under X11). Note that it only sets
@@ -1478,17 +1529,23 @@ theme with a background color in your editor, it will not be rendered as
 transparent. Instead you should change the default background color in your
 kitty config and not use a background color in the editor color scheme. Or use
 the escape codes to set the terminals default colors in a shell script to
-launch your editor. Be aware that using a value less than 1.0 is a (possibly
+launch your editor. See also :opt:`transparent_background_colors`.
+Be aware that using a value less than 1.0 is a (possibly
 significant) performance hit. When using a low value for this setting, it is
 desirable that you set the :opt:`background` color to a color the matches the
-general color of the desktop background, for best text rendering.  If you want
-to dynamically change transparency of windows, set
+general color of the desktop background, for best text rendering. Note that
+to workaround window managers not doing gamma-corrected blending kitty
+makes background_opacity non-linear which means, especially for light backgrounds
+you might need to make the value much lower than you expect to get good results,
+see :iss:`6218` for details.
+
+If you want to dynamically change transparency of windows, set
 :opt:`dynamic_background_opacity` to :code:`yes` (this is off by default as it
 has a performance cost). Changing this option when reloading the config will
 only work if :opt:`dynamic_background_opacity` was enabled in the original
 config.
-'''
-    )
+""",
+)
 
 opt('background_blur', '0', option_type='int', ctype='int',
     long_text='''
@@ -1504,7 +1561,7 @@ on macOS and KDE.
 
 opt('background_image', 'none',
     option_type='config_or_absolute_path', ctype='!background_image',
-    long_text='Path to a background image. Must be in PNG format.'
+    long_text='Path to a background image. Must be in PNG/JPEG/WEBP/TIFF/GIF/BMP format.'
     )
 
 opt('background_image_layout', 'tiled',
@@ -1522,6 +1579,23 @@ opt('background_image_linear', 'no',
     option_type='to_bool', ctype='bool',
     long_text='When background image is scaled, whether linear interpolation should be used.'
     )
+
+opt('transparent_background_colors', '', option_type='transparent_background_colors', long_text='''
+A space separated list of upto 7 colors, with opacity. When the background color of a cell matches one of these colors,
+it is rendered semi-transparent using the specified opacity.
+
+Useful in more complex UIs like editors where you could want more than a single background color
+to be rendered as transparent, for instance, for a cursor highlight line background or a highlighted block.
+Terminal applications can set this color using :ref:`The kitty color control <color_control>`
+escape code.
+
+The syntax for specifying colors is: :code:`color@opacity`, where the :code:`@opacity`
+part is optional. When unspecified, the value of :opt:`background_opacity` is used. For example::
+
+    transparent_background_colors red@0.5 #00ff00@0.3
+
+'''
+)
 
 opt('dynamic_background_opacity', 'no',
     option_type='to_bool', ctype='bool',
@@ -1658,32 +1732,32 @@ opt('color15', '#ffffff',
     )
 
 opt('mark1_foreground', 'black',
-    option_type='to_color', ctype='color_as_int',
+    option_type='to_color',
     long_text='Color for marks of type 1'
     )
 
 opt('mark1_background', '#98d3cb',
-    option_type='to_color', ctype='color_as_int',
+    option_type='to_color',
     long_text='Color for marks of type 1 (light steel blue)'
     )
 
 opt('mark2_foreground', 'black',
-    option_type='to_color', ctype='color_as_int',
+    option_type='to_color',
     long_text='Color for marks of type 2'
     )
 
 opt('mark2_background', '#f2dcd3',
-    option_type='to_color', ctype='color_as_int',
+    option_type='to_color',
     long_text='Color for marks of type 1 (beige)'
     )
 
 opt('mark3_foreground', 'black',
-    option_type='to_color', ctype='color_as_int',
+    option_type='to_color',
     long_text='Color for marks of type 3'
     )
 
 opt('mark3_background', '#f274bc',
-    option_type='to_color', ctype='color_as_int',
+    option_type='to_color',
     long_text='Color for marks of type 3 (violet)'
     )
 
@@ -2896,6 +2970,7 @@ agr('advanced', 'Advanced')
 opt('shell', '.',
     long_text='''
 The shell program to execute. The default value of :code:`.` means to use
+the value of of the :envvar:`SHELL` environment variable or if unset,
 whatever shell is set as the default shell for the current user. Note that on
 macOS if you change this, you might need to add :code:`--login` and
 :code:`--interactive` to ensure that the shell starts in interactive mode and
@@ -2932,7 +3007,7 @@ their stdout/stderr/stdin no longer work.
 
 opt('+remote_control_password', '',
     option_type='remote_control_password',
-    add_to_default=False,
+    add_to_default=False, has_secret=True,
     long_text='''
 Allow other programs to control kitty using passwords. This option can be
 specified multiple times to add multiple passwords. If no passwords are present
@@ -3032,6 +3107,29 @@ The value of :code:`VAR2` will be :code:`<path to home directory>/a/b`.
 '''
     )
 
+opt('+filter_notification', '', option_type='filter_notification', add_to_default=False, long_text='''
+Specify rules to filter out notifications sent by applications running in kitty.
+Can be specified multiple times to create multiple filter rules. A rule specification
+is of the form :code:`field:regexp`. A filter rule
+can match on any of the fields: :code:`title`, :code:`body`, :code:`app`, :code:`type`.
+The special value of :code:`all` filters out all notifications. Rules can be combined
+using Boolean operators. Some examples::
+
+    filter_notification title:hello or body:"abc.*def"
+    # filter out notification from vim except for ones about updates, (?i)
+    # makes matching case insensitive.
+    filter_notification app:"[ng]?vim" and not body:"(?i)update"
+    # filter out all notifications
+    filter_notification all
+
+The field :code:`app` is the name of the application sending the notification and :code:`type`
+is the type of the notification. Not all applications will send these fields, so you can also
+match on the title and body of the notification text. More sophisticated programmatic filtering
+and custom actions on notifications can be done by creating a notifications.py file in the
+kitty config directory (:file:`~/.config/kitty`). An annotated sample is
+:link:`available <https://github.com/kovidgoyal/kitty/blob/master/docs/notifications.py>`.
+''')
+
 opt('+watcher', '',
     option_type='store_multiple',
     add_to_default=False,
@@ -3117,8 +3215,7 @@ is applied. See also :opt:`clipboard_control`.
 '''
     )
 
-opt('file_transfer_confirmation_bypass', '',
-    long_text='''
+opt('file_transfer_confirmation_bypass', '', has_secret=True, long_text='''
 The password that can be supplied to the :doc:`file transfer kitten
 </kittens/transfer>` to skip the transfer confirmation prompt. This should only
 be used when initiating transfers from trusted computers, over trusted networks
@@ -3201,7 +3298,8 @@ The possible values are:
 :code:`invisible`
     Only send a notification when the window both is unfocused and not visible
     to the user, for example, because it is in an inactive tab or its OS window
-    is not currently active.
+    is not currently visible (on platforms that support OS window visibility querying
+    this considers an OS Window visible iff it is active).
 
 :code:`always`
     Always send a notification, regardless of window state.
@@ -3217,7 +3315,13 @@ and exits will spam a notification.
 Second, the action to perform. The default is :code:`notify`. The possible values are:
 
 :code:`notify`
-    Send a desktop notification.
+    Send a desktop notification. The subsequent arguments are optional and specify when
+    the notification is automatically cleared. The set of possible events when the notification is
+    cleared are: :code:`focus` and :code:`next`. :code:`focus` means that when the notification
+    policy is :code:`unfocused` or :code:`invisible` the notification is automatically cleared
+    when the window regains focus. The value of :code:`next` means that the previous notification
+    is cleared when the next notification is shown. The default when no arguments are specified
+    is: :code:`focus next`.
 
 :code:`bell`
     Ring the terminal bell.
@@ -3236,6 +3340,9 @@ Some more examples::
     # Run 'notify-send' when a command takes more than 10 seconds in a invisible window
     # Here %c is replaced by the current command line and %s by the job exit code
     notify_on_cmd_finish invisible 10.0 command notify-send "job finished with status: %s" %c
+    # Do not clear previous notification when next command finishes or window regains focus
+    notify_on_cmd_finish invisible 5.0 notify
+
 '''
     )
 
@@ -3266,12 +3373,14 @@ note that not all software supports this. A value of :code:`none` means do not t
 
 
 opt('forward_stdio', 'no', option_type='to_bool', long_text='''
-Forward STDOUT and STDERR of the kitty process to child processes
-as file descriptors 3 and 4. This is useful for debugging as it
+Forward STDOUT and STDERR of the kitty process to child processes.
+This is useful for debugging as it
 allows child processes to print to kitty's STDOUT directly. For example,
-:code:`echo hello world >&3` in a shell will print to the parent kitty's
-STDOUT. When enabled, this also sets the :code:`KITTY_STDIO_FORWARDED=3`
-environment variable so child processes know about the forwarding.
+:code:`echo hello world >&$KITTY_STDIO_FORWARDED` in a shell will print
+to the parent kitty's STDOUT. Sets the :code:`KITTY_STDIO_FORWARDED=fdnum`
+environment variable so child processes know about the forwarding. Note that
+on macOS this prevents the shell from being run via the login utility so getlogin()
+will not work in programs run in this session.
 ''')
 
 opt('+menu_map', '',
@@ -3931,8 +4040,9 @@ map('Set tab title',
 egr('''
 You can also create shortcuts to go to specific :term:`tabs <tab>`, with
 :code:`1` being the first tab, :code:`2` the second tab and :code:`-1` being the
-previously active tab, and any number larger than the last tab being the last
-tab::
+previously active tab, :code:`-2` being the tab active before the previously active tab and so on.
+Any number larger than the number of tabs goes to the last tab and any number less
+than the number of previously used tabs in the history goes to the oldest previously used tab in the history::
 
     map ctrl+alt+1 goto_tab 1
     map ctrl+alt+2 goto_tab 2
@@ -4217,7 +4327,7 @@ the screen, instead of just clearing the screen. For ZSH, in :file:`~/.zshrc`, a
     bindkey '^l' ctrl_l
 
 Alternatively, you can just add :code:`map ctrl+l clear_terminal to_cursor_scroll active` to :file:`kitty.conf` which
-works with no changes to the shell rc files, but only clears up to the prompt, it does not clear anytext at the prompt itself.
+works with no changes to the shell rc files, but only clears up to the prompt, it does not clear any text at the prompt itself.
 '''
     )
 
@@ -4226,10 +4336,22 @@ map('Reset the terminal',
     only='macos',
     )
 
-map('Clear up to cursor line',
+map('Clear to start',
     'clear_terminal_and_scrollback cmd+k clear_terminal to_cursor active',
     only='macos',
     )
+
+map('Clear scrollback',
+    'clear_scrollback option+cmd+k clear_terminal scrollback active',
+    only='macos',
+    )
+
+map('Clear screen',
+    'clear_screen cmd+ctrl+l clear_terminal to_cursor_scroll active',
+    only='macos',
+    )
+
+
 
 map('Reload kitty.conf',
     'reload_config_file kitty_mod+f5 load_config_file',
@@ -4279,7 +4401,7 @@ This will send "Special text" when you press the :kbd:`Ctrl+Alt+A` key
 combination. The text to be sent decodes :link:`ANSI C escapes <https://www.gnu.org/software/bash/manual/html_node/ANSI_002dC-Quoting.html>`
 so you can use escapes like :code:`\\\\e` to send control codes or :code:`\\\\u21fb` to send
 Unicode characters (or you can just input the Unicode characters directly as
-UTF-8 text). You can use ``kitten show_key`` to get the key escape
+UTF-8 text). You can use ``kitten show-key`` to get the key escape
 codes you want to emulate.
 
 The first argument to :code:`send_text` is the keyboard modes in which to

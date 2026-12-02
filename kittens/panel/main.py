@@ -2,18 +2,26 @@
 # License: GPL v3 Copyright: 2018, Kovid Goyal <kovid at kovidgoyal.net>
 
 import sys
-from typing import Any, Callable, Dict, List, Tuple
+from collections.abc import Callable
+from typing import Any
 
 from kitty.cli import parse_args
 from kitty.cli_stub import PanelCLIOptions
 from kitty.constants import appname, is_macos, is_wayland
 from kitty.fast_data_types import (
     GLFW_EDGE_BOTTOM,
+    GLFW_EDGE_CENTER,
     GLFW_EDGE_LEFT,
+    GLFW_EDGE_NONE,
     GLFW_EDGE_RIGHT,
     GLFW_EDGE_TOP,
+    GLFW_FOCUS_EXCLUSIVE,
+    GLFW_FOCUS_NOT_ALLOWED,
+    GLFW_FOCUS_ON_DEMAND,
     GLFW_LAYER_SHELL_BACKGROUND,
+    GLFW_LAYER_SHELL_OVERLAY,
     GLFW_LAYER_SHELL_PANEL,
+    GLFW_LAYER_SHELL_TOP,
     glfw_primary_monitor_size,
     make_x11_window_a_dock_window,
 )
@@ -22,14 +30,48 @@ from kitty.types import LayerShellConfig
 from kitty.typing import EdgeLiteral
 
 OPTIONS = r'''
---lines --columns
+--lines
 type=int
 default=1
-The number of lines shown in the panel if horizontal otherwise the number of columns shown in the panel. Ignored for background panels.
+The number of lines shown in the panel. Ignored for background, centered, and vertical panels.
+
+
+--columns
+type=int
+default=1
+The number of columns shown in the panel. Ignored for background, centered, and horizontal panels.
+
+
+--margin-top
+type=int
+default=0
+Request a given top margin to the compositor.
+Only works on a Wayland compositor that supports the wlr layer shell protocol.
+
+
+--margin-left
+type=int
+default=0
+Request a given left margin to the compositor.
+Only works on a Wayland compositor that supports the wlr layer shell protocol.
+
+
+--margin-bottom
+type=int
+default=0
+Request a given bottom margin to the compositor.
+Only works on a Wayland compositor that supports the wlr layer shell protocol.
+
+
+--margin-right
+type=int
+default=0
+Request a given right margin to the compositor.
+Only works on a Wayland compositor that supports the wlr layer shell protocol.
 
 
 --edge
-choices=top,bottom,left,right,background
+choices=top,bottom,left,right,background,center,none
 default=top
 Which edge of the screen to place the panel on. Note that some window managers
 (such as i3) do not support placing docked windows on the left and right edges.
@@ -37,6 +79,19 @@ The value :code:`background` means make the panel the "desktop wallpaper". This
 is only supported on Wayland, not X11 and note that when using sway if you set
 a background in your sway config it will cover the background drawn using this
 kitten.
+Additionally, there are two Wayland only values: :code:`center` and :code:`none`.
+The value :code:`center` anchors the panel to all sides and covers the entire
+display by default. The panel can be shrunk using the margin parameters.
+The value :code:`none` anchors the panel to the top left corner and should be
+placed using the margin parameters.
+
+
+--layer
+choices=background,bottom,top,overlay
+default=bottom
+On a Wayland compositor that supports the wlr layer shell protocol, specifies the layer
+on which the panel should be drawn. This parameter is ignored and set to
+:code:`background` if :option:`--edge` is set to :code:`background`.
 
 
 --config -c
@@ -68,6 +123,29 @@ condition=not is_macos
 Set the name part of the :italic:`WM_CLASS` property (defaults to using the value from :option:`{appname} --class`)
 
 
+--focus-policy
+choices=not-allowed,exclusive,on-demand
+default=not-allowed
+On a Wayland compositor that supports the wlr layer shell protocol, specify the focus policy for keyboard
+interactivity with the panel. Please refer to the wlr layer shell protocol documentation for more details.
+
+
+--exclusive-zone
+type=int
+default=-1
+On a Wayland compositor that supports the wlr layer shell protocol, request a given exclusive zone for the panel.
+Please refer to the wlr layer shell documentation for more details on the meaning of exclusive and its value.
+If :option:`--edge` is set to anything other than :code:`center` or :code:`none`, this flag will not have any
+effect unless the flag :option:`--override-exclusive-zone` is also set.
+If :option:`--edge` is set to :code:`background`, this option has no effect.
+
+
+--override-exclusive-zone
+type=bool-set
+On a Wayland compositor that supports the wlr layer shell protocol, override the default exclusive zone.
+This has effect only if :option:`--edge` is set to :code:`top`, :code:`left`, :code:`bottom` or :code:`right`.
+
+
 --debug-rendering
 type=bool-set
 For internal debugging use.
@@ -79,11 +157,11 @@ help_text = 'Use a command line program to draw a GPU accelerated panel on your 
 usage = 'program-to-run'
 
 
-def parse_panel_args(args: List[str]) -> Tuple[PanelCLIOptions, List[str]]:
+def parse_panel_args(args: list[str]) -> tuple[PanelCLIOptions, list[str]]:
     return parse_args(args, OPTIONS, usage, help_text, 'kitty +kitten panel', result_class=PanelCLIOptions)
 
 
-Strut = Tuple[int, int, int, int, int, int, int, int, int, int, int, int]
+Strut = tuple[int, int, int, int, int, int, int, int, int, int, int, int]
 
 
 def create_strut(
@@ -117,45 +195,73 @@ window_width = window_height = 0
 def setup_x11_window(win_id: int) -> None:
     if is_wayland():
         return
-    func = globals()[f'create_{args.edge}_strut']
+    try:
+        func = globals()[f'create_{args.edge}_strut']
+    except KeyError:
+        raise SystemExit(f'The value {args.edge} is not support for --edge on X11')
     strut = func(win_id, window_width, window_height)
     make_x11_window_a_dock_window(win_id, strut)
 
 
-def initial_window_size_func(opts: WindowSizeData, cached_values: Dict[str, Any]) -> Callable[[int, int, float, float, float, float], Tuple[int, int]]:
+def initial_window_size_func(opts: WindowSizeData, cached_values: dict[str, Any]) -> Callable[[int, int, float, float, float, float], tuple[int, int]]:
 
     def es(which: EdgeLiteral) -> float:
         return edge_spacing(which, opts)
 
-    def initial_window_size(cell_width: int, cell_height: int, dpi_x: float, dpi_y: float, xscale: float, yscale: float) -> Tuple[int, int]:
+    def initial_window_size(cell_width: int, cell_height: int, dpi_x: float, dpi_y: float, xscale: float, yscale: float) -> tuple[int, int]:
         if not is_macos and not is_wayland():
             # Not sure what the deal with scaling on X11 is
             xscale = yscale = 1
         global window_width, window_height
         monitor_width, monitor_height = glfw_primary_monitor_size()
 
-        if args.edge in {'top', 'bottom'}:
+        if args.edge in {'left', 'right'}:
+            spacing = es('left') + es('right')
+            window_width = int(cell_width * args.columns / xscale + (dpi_x / 72) * spacing + 1)
+            window_height = monitor_height
+        elif args.edge in {'top', 'bottom'}:
             spacing = es('top') + es('bottom')
             window_height = int(cell_height * args.lines / yscale + (dpi_y / 72) * spacing + 1)
             window_width = monitor_width
-        elif args.edge == 'background':
+        elif args.edge in {'background', 'center'}:
             window_width, window_height = monitor_width, monitor_height
         else:
-            spacing = es('left') + es('right')
-            window_width = int(cell_width * args.lines / xscale + (dpi_x / 72) * spacing + 1)
-            window_height = monitor_height
+            x_spacing = es('left') + es('right')
+            window_width = int(cell_width * args.columns / xscale + (dpi_x / 72) * x_spacing + 1)
+            y_spacing = es('top') + es('bottom')
+            window_height = int(cell_height * args.lines / yscale + (dpi_y / 72) * y_spacing + 1)
         return window_width, window_height
 
     return initial_window_size
 
 
 def layer_shell_config(opts: PanelCLIOptions) -> LayerShellConfig:
-    ltype = GLFW_LAYER_SHELL_BACKGROUND if opts.edge == 'background' else GLFW_LAYER_SHELL_PANEL
-    edge = {'top': GLFW_EDGE_TOP, 'bottom': GLFW_EDGE_BOTTOM, 'left': GLFW_EDGE_LEFT, 'right': GLFW_EDGE_RIGHT}.get(opts.edge, GLFW_EDGE_TOP)
-    return LayerShellConfig(type=ltype, edge=edge, size_in_cells=max(1, opts.lines), output_name=opts.output_name or '')
+    ltype = {'background': GLFW_LAYER_SHELL_BACKGROUND,
+             'bottom': GLFW_LAYER_SHELL_PANEL,
+             'top': GLFW_LAYER_SHELL_TOP,
+             'overlay': GLFW_LAYER_SHELL_OVERLAY}.get(opts.layer, GLFW_LAYER_SHELL_PANEL)
+    ltype = GLFW_LAYER_SHELL_BACKGROUND if opts.edge == 'background' else ltype
+    edge = {
+        'top': GLFW_EDGE_TOP, 'bottom': GLFW_EDGE_BOTTOM, 'left': GLFW_EDGE_LEFT, 'right': GLFW_EDGE_RIGHT, 'center': GLFW_EDGE_CENTER, 'none': GLFW_EDGE_NONE
+    }.get(opts.edge, GLFW_EDGE_TOP)
+    focus_policy = {
+        'not-allowed': GLFW_FOCUS_NOT_ALLOWED, 'exclusive': GLFW_FOCUS_EXCLUSIVE, 'on-demand': GLFW_FOCUS_ON_DEMAND
+    }.get(opts.focus_policy, GLFW_FOCUS_NOT_ALLOWED)
+    return LayerShellConfig(type=ltype,
+                            edge=edge,
+                            x_size_in_cells=max(1, opts.columns),
+                            y_size_in_cells=max(1, opts.lines),
+                            requested_top_margin=max(0, opts.margin_top),
+                            requested_left_margin=max(0, opts.margin_left),
+                            requested_bottom_margin=max(0, opts.margin_bottom),
+                            requested_right_margin=max(0, opts.margin_right),
+                            focus_policy=focus_policy,
+                            requested_exclusive_zone=opts.exclusive_zone,
+                            override_exclusive_zone=opts.override_exclusive_zone,
+                            output_name=opts.output_name or '')
 
 
-def main(sys_args: List[str]) -> None:
+def main(sys_args: list[str]) -> None:
     global args
     if is_macos:
         raise SystemExit('Currently the panel kitten is not supported on macOS')

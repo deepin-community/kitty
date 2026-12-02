@@ -240,6 +240,16 @@
     },
 
     {
+        "name": "pixman",
+        "os": "linux",
+        "unix": {
+            "filename": "pixman-0.44.2.tar.xz",
+            "hash": "sha256:50baf820dde0c5ff9714d03d2df4970f606a3d3b1024f5404c0398a9821cc4b0",
+            "urls": ["https://www.cairographics.org/releases/pixman-0.44.2.tar.xz"]
+        }
+    },
+
+    {
         "name": "freetype",
         "os": "linux",
         "unix": {
@@ -260,6 +270,16 @@
     },
 
     {
+        "name": "cairo",
+        "os": "linux",
+        "unix": {
+            "filename": "cairo-1.18.2.tar.xz",
+            "hash": "sha256:a62b9bb42425e844cc3d6ddde043ff39dbabedd1542eba57a2eb79f85889d45a",
+            "urls": ["https://www.cairographics.org/releases/cairo-1.18.2.tar.xz"]
+        }
+    },
+
+    {
         "name": "harfbuzz",
         "unix": {
             "filename": "harfbuzz-8.5.0.tar.xz",
@@ -270,7 +290,7 @@
 
     {
         "name": "simde",
-        "comment": "Cannot update till gcc in the build VM is updated as simde 8 requires newer gcc",
+        "comment": "Cannot update till gcc in the build VM is updated as simde 0.8 requires newer gcc",
         "unix": {
             "filename": "simde-amalgamated-0.7.6.tar.xz",
             "hash": "sha256:703eac1f2af7de1f7e4aea2286130b98e1addcc0559426e78304c92e2b4eb5e1",
@@ -292,9 +312,9 @@
         "name": "wayland-protocols",
         "os": "linux",
         "unix": {
-            "filename": "wayland-protocols-1.36.tar.xz",
-            "hash": "sha256:71fd4de05e79f9a1ca559fac30c1f8365fa10346422f9fe795f74d77b9ef7e92",
-            "urls": ["https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.36/downloads/{filename}"]
+            "filename": "wayland-protocols-1.41.tar.xz",
+            "hash": "sha256:2786b6b1b79965e313f2c289c12075b9ed700d41844810c51afda10ee329576b",
+            "urls": ["https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.41/downloads/{filename}"]
         }
     }
 

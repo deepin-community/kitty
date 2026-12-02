@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,7 +17,6 @@ import (
 	"kitty/tools/tui/loop"
 	"kitty/tools/utils"
 
-	"golang.org/x/exp/slices"
 	"golang.org/x/sys/unix"
 )
 
@@ -42,7 +42,7 @@ const chinese_lorem_ipsum = `
 const misc_unicode = `
 ‘’“”‹›«»‚„ 😀😛😇😈😉😍😎😮👍👎 —–§¶†‡©®™ →⇒•·°±−×÷¼½½¾
 …µ¢£€¿¡¨´¸ˆ˜ ÀÁÂÃÄÅÆÇÈÉÊË ÌÍÎÏÐÑÒÓÔÕÖØ ŒŠÙÚÛÜÝŸÞßàá âãäåæçèéêëìí
-îïðñòóôõöøœš ùúûüýÿþªºαΩ∞
+îïðñòóôõöøœš ùúûüýÿþªºαΩ∞ ū̀n̂o᷵H̨a̠b̡͓̐c̡͓̐X̡͓̐
 `
 
 var opts Options
@@ -209,7 +209,7 @@ func images() (r result, err error) {
 
 func long_escape_codes() (r result, err error) {
 	data := random_string_of_bytes(8024, ascii_printable)
-	// OSC 6 is document reporting which kitty ignores after parsing
+	// OSC 6 is document reporting or XTerm special color which kitty ignores after parsing
 	data = strings.Repeat("\x1b]6;"+data+"\x07", 1024)
 	const desc = "Long escape codes"
 	duration, data_sz, reps, err := benchmark_data(desc, data, opts)

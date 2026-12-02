@@ -7,33 +7,27 @@ import re
 import sys
 import weakref
 from collections import deque
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager, suppress
 from enum import Enum, IntEnum, auto
 from functools import lru_cache, partial
 from gettext import gettext as _
 from itertools import chain
+from re import Pattern
 from time import time_ns
 from typing import (
     TYPE_CHECKING,
     Any,
-    Callable,
     Deque,
-    Dict,
-    Generator,
-    Iterable,
-    List,
+    Literal,
     NamedTuple,
     Optional,
-    Pattern,
-    Sequence,
-    Tuple,
     Union,
 )
 
 from .child import ProcessDesc
 from .cli_stub import CLIOptions
 from .clipboard import ClipboardRequestManager, set_clipboard_string
-from .config import build_ansi_color_table
 from .constants import (
     appname,
     clear_handled_signals,
@@ -45,6 +39,7 @@ from .fast_data_types import (
     CURSOR_BEAM,
     CURSOR_BLOCK,
     CURSOR_UNDERLINE,
+    ESC_CSI,
     ESC_DCS,
     ESC_OSC,
     GLFW_MOD_CONTROL,
@@ -56,11 +51,13 @@ from .fast_data_types import (
     SCROLL_LINE,
     SCROLL_PAGE,
     Color,
+    ColorProfile,
     KeyEvent,
     Screen,
     add_timer,
     add_window,
     base64_decode,
+    buffer_keys_in_window,
     cell_size_for_window,
     click_mouse_cmd_output,
     click_mouse_url,
@@ -68,8 +65,10 @@ from .fast_data_types import (
     encode_key_for_tty,
     get_boss,
     get_click_interval,
+    get_mouse_data_for_window,
     get_options,
     is_css_pointer_name_valid,
+    is_modifier_key,
     last_focused_os_window_id,
     mark_os_window_dirty,
     monotonic,
@@ -78,6 +77,7 @@ from .fast_data_types import (
     pointer_name_to_css_name,
     pt_to_px,
     replace_c0_codes_except_nl_space_tab,
+    set_redirect_keys_to_overlay,
     set_window_logo,
     set_window_padding,
     set_window_render_data,
@@ -88,28 +88,19 @@ from .fast_data_types import (
     wakeup_main_loop,
 )
 from .keys import keyboard_mode_name, mod_mask
-from .notify import (
-    NotificationCommand,
-    NotifyImplementation,
-    OnlyWhen,
-    Urgency,
-    handle_notification_cmd,
-    notify_with_command,
-    sanitize_identifier_pat,
-)
-from .options.types import Options
+from .progress import Progress
 from .rgb import to_color
 from .terminfo import get_capabilities
 from .types import MouseEvent, OverlayType, WindowGeometry, ac, run_once
 from .typing import BossType, ChildType, EdgeLiteral, TabType, TypedDict
 from .utils import (
+    color_as_int,
     docs_url,
     key_val_matcher,
     kitty_ansi_sanitizer_pat,
     log_error,
     open_cmd,
     open_url,
-    parse_color_set,
     path_from_osc7_url,
     resolve_custom_file,
     resolved_shell,
@@ -120,20 +111,22 @@ from .utils import (
     shlex_split,
 )
 
-MatchPatternType = Union[Pattern[str], Tuple[Pattern[str], Optional[Pattern[str]]]]
+MatchPatternType = Union[Pattern[str], tuple[Pattern[str], Optional[Pattern[str]]]]
 
 
 if TYPE_CHECKING:
     from kittens.tui.handler import OpenUrlHandler
 
+    from .fast_data_types import MousePosition
     from .file_transmission import FileTransmission
+    from .notifications import OnlyWhen
 
 
 class CwdRequestType(Enum):
-    current: int = auto()
-    last_reported: int = auto()
-    oldest: int = auto()
-    root: int = auto()
+    current = auto()
+    last_reported = auto()
+    oldest = auto()
+    root = auto()
 
 
 class CwdRequest:
@@ -141,7 +134,6 @@ class CwdRequest:
     def __init__(self, window: Optional['Window'] = None, request_type: CwdRequestType = CwdRequestType.current) -> None:
         self.window_id = -1 if window is None else window.id
         self.request_type = request_type
-        self.rc_from_window_id = 0
 
     def __bool__(self) -> bool:
         return self.window_id > -1
@@ -162,7 +154,7 @@ class CwdRequest:
             return window.get_cwd_of_root_child() or ''
         return window.get_cwd_of_child(oldest=self.request_type is CwdRequestType.oldest) or ''
 
-    def modify_argv_for_launch_with_cwd(self, argv: List[str], env: Optional[Dict[str, str]]=None) -> str:
+    def modify_argv_for_launch_with_cwd(self, argv: list[str], env: dict[str, str] | None=None) -> str:
         window = self.window
         if not window:
             return ''
@@ -226,7 +218,7 @@ def decode_cmdline(x: str) -> str:
     ctype, sep, val = x.partition('=')
     if ctype == 'cmdline':
         return next(shlex_split(val, True))
-    if ctype == 'cmdline_url':
+    elif ctype == 'cmdline_url':
         from urllib.parse import unquote
         return unquote(val)
     return ''
@@ -237,19 +229,20 @@ class WindowDict(TypedDict):
     is_focused: bool
     is_active: bool
     title: str
-    pid: Optional[int]
+    pid: int | None
     cwd: str
-    cmdline: List[str]
+    cmdline: list[str]
     last_reported_cmdline: str
     last_cmd_exit_status: int
-    env: Dict[str, str]
-    foreground_processes: List[ProcessDesc]
+    env: dict[str, str]
+    foreground_processes: list[ProcessDesc]
     is_self: bool
     lines: int
     columns: int
-    user_vars: Dict[str, str]
+    user_vars: dict[str, str]
     at_prompt: bool
     created_at: int
+    in_alternate_screen: bool
 
 
 class PipeData(TypedDict):
@@ -288,18 +281,19 @@ DYNAMIC_COLOR_CODES.update({k+100: v for k, v in DYNAMIC_COLOR_CODES.items()})
 
 class Watcher:
 
-    def __call__(self, boss: BossType, window: 'Window', data: Dict[str, Any]) -> None:
+    def __call__(self, boss: BossType, window: 'Window', data: dict[str, Any]) -> None:
         pass
 
 
 class Watchers:
 
-    on_resize: List[Watcher]
-    on_close: List[Watcher]
-    on_focus_change: List[Watcher]
-    on_set_user_var: List[Watcher]
-    on_title_change: List[Watcher]
-    on_cmd_startstop: List[Watcher]
+    on_resize: list[Watcher]
+    on_close: list[Watcher]
+    on_focus_change: list[Watcher]
+    on_set_user_var: list[Watcher]
+    on_title_change: list[Watcher]
+    on_cmd_startstop: list[Watcher]
+    on_color_scheme_preference_change: list[Watcher]
 
     def __init__(self) -> None:
         self.on_resize = []
@@ -308,9 +302,10 @@ class Watchers:
         self.on_set_user_var = []
         self.on_title_change = []
         self.on_cmd_startstop = []
+        self.on_color_scheme_preference_change = []
 
     def add(self, others: 'Watchers') -> None:
-        def merge(base: List[Watcher], other: List[Watcher]) -> None:
+        def merge(base: list[Watcher], other: list[Watcher]) -> None:
             for x in other:
                 if x not in base:
                     base.append(x)
@@ -320,10 +315,12 @@ class Watchers:
         merge(self.on_set_user_var, others.on_set_user_var)
         merge(self.on_title_change, others.on_title_change)
         merge(self.on_cmd_startstop, others.on_cmd_startstop)
+        merge(self.on_color_scheme_preference_change, others.on_color_scheme_preference_change)
 
     def clear(self) -> None:
         del self.on_close[:], self.on_resize[:], self.on_focus_change[:]
         del self.on_set_user_var[:], self.on_title_change[:], self.on_cmd_startstop[:]
+        del self.on_color_scheme_preference_change[:]
 
     def copy(self) -> 'Watchers':
         ans = Watchers()
@@ -333,20 +330,21 @@ class Watchers:
         ans.on_set_user_var = self.on_set_user_var[:]
         ans.on_title_change = self.on_title_change[:]
         ans.on_cmd_startstop = self.on_cmd_startstop[:]
+        ans.on_color_scheme_preference_change = self.on_color_scheme_preference_change[:]
         return ans
 
     @property
     def has_watchers(self) -> bool:
-        return bool(self.on_close or self.on_resize or self.on_focus_change
+        return bool(self.on_close or self.on_resize or self.on_focus_change or self.on_color_scheme_preference_change
                     or self.on_set_user_var or self.on_title_change or self.on_cmd_startstop)
 
 
-def call_watchers(windowref: Callable[[], Optional['Window']], which: str, data: Dict[str, Any]) -> None:
+def call_watchers(windowref: Callable[[], Optional['Window']], which: str, data: dict[str, Any]) -> None:
 
-    def callback(timer_id: Optional[int]) -> None:
+    def callback(timer_id: int | None) -> None:
         w = windowref()
         if w is not None:
-            watchers: List[Watcher] = getattr(w.watchers, which)
+            watchers: list[Watcher] = getattr(w.watchers, which)
             w.call_watchers(watchers, data)
 
     add_timer(callback, 0, False)
@@ -368,7 +366,7 @@ def as_text(
     alternate_screen: bool = False,
     add_cursor: bool = False
 ) -> str:
-    lines: List[str] = []
+    lines: list[str] = []
     add_history = add_history and not (screen.is_using_alternate_linebuf() ^ alternate_screen)
     if alternate_screen:
         f = screen.as_text_alternate
@@ -390,7 +388,7 @@ def as_text(
 
     if add_history:
         pht = pagerhist(screen, as_ansi, add_wrap_markers)
-        h: List[str] = [pht] if pht else []
+        h: list[str] = [pht] if pht else []
         screen.as_text_for_history_buf(h.append, as_ansi, add_wrap_markers)
         if h:
             if as_ansi:
@@ -404,19 +402,6 @@ def as_text(
         ans += ctext
     return ans
 
-
-
-def setup_colors(screen: Screen, opts: Options) -> None:
-    screen.color_profile.update_ansi_color_table(build_ansi_color_table(opts))
-
-    def s(c: Optional[Color]) -> int:
-        return 0 if c is None else (0xff000000 | int(c))
-    screen.color_profile.set_configured_colors(
-        s(opts.foreground), s(opts.background),
-        s(opts.cursor), s(opts.cursor_text_color),
-        s(opts.selection_foreground), s(opts.selection_background),
-        s(opts.visual_bell_color)
-    )
 
 
 @run_once
@@ -455,7 +440,7 @@ def text_sanitizer(as_ansi: bool, add_wrap_markers: bool) -> Callable[[str], str
 
 
 def cmd_output(screen: Screen, which: CommandOutput = CommandOutput.last_run, as_ansi: bool = False, add_wrap_markers: bool = False) -> str:
-    lines: List[str] = []
+    lines: list[str] = []
     search_in_pager_hist = screen.cmd_output(which, lines.append, as_ansi, add_wrap_markers)
     if search_in_pager_hist:
         pht = pagerhist(screen, as_ansi, add_wrap_markers, True)
@@ -472,13 +457,100 @@ def process_remote_print(msg: memoryview) -> str:
     return replace_c0_codes_except_nl_space_tab(base64_decode(msg)).decode('utf-8', 'replace')
 
 
-class EdgeWidths:
-    left: Optional[float]
-    top: Optional[float]
-    right: Optional[float]
-    bottom: Optional[float]
+def transparent_background_color_control(cp: ColorProfile, responses: dict[str, str], index: int, key: str, sep: str, val: str) -> None:
+    if sep == '=':
+        if val == '?':
+            if index > 8:
+                responses[key] = '?'
+            else:
+                c = cp.get_transparent_background_color(index - 1)
+                if c is None:
+                    responses[key] = ''
+                else:
+                    opacity = max(0, min(c.alpha / 255.0, 1))
+                    responses[key] = f'rgb:{c.red:02x}/{c.green:02x}/{c.blue:02x}@{opacity:.4f}'
+        elif index <= 8:
+            col, _, o = val.partition('@')
+            try:
+                opacity = float(o)
+            except Exception:
+                opacity = -1.0
+            c = to_color(col)
+            if c is not None:
+                cp.set_transparent_background_color(index - 1, c, opacity)
+    elif index <= 8:
+        cp.set_transparent_background_color(index - 1)
 
-    def __init__(self, serialized: Optional[Dict[str, Optional[float]]] = None):
+
+def color_control(cp: ColorProfile, code: int, value: str | bytes | memoryview = '') -> str:
+    if isinstance(value, (bytes, memoryview)):
+        value = str(value, 'utf-8', 'replace')
+    responses: dict[str, str] = {}
+    for rec in value.split(';'):
+        key, sep, val = rec.partition('=')
+        if key.startswith('transparent_background_color'):
+            index = int(key[len('transparent_background_color'):])
+            transparent_background_color_control(cp, responses, index, key, sep, val)
+            continue
+        attr = {
+            'foreground': 'default_fg', 'background': 'default_bg',
+            'selection_background': 'highlight_bg', 'selection_foreground': 'highlight_fg',
+            'cursor': 'cursor_color', 'cursor_text': 'cursor_text_color',
+            'visual_bell': 'visual_bell_color',
+        }.get(key, '')
+        colnum = -1
+        with suppress(Exception):
+            colnum = int(key)
+
+        def serialize_color(c: Color | None) -> str:
+            return '' if c is None else f'rgb:{c.red:02x}/{c.green:02x}/{c.blue:02x}'
+
+        if sep == '=':
+            if val == '?':
+                if attr:
+                    c = getattr(cp, attr)
+                    responses[key] = serialize_color(c)
+                else:
+                    if 0 <= colnum <= 255:
+                        c = cp.as_color((colnum << 8) | 1)
+                        responses[key] = serialize_color(c)
+                    else:
+                        responses[key] = '?'
+            else:
+                if attr:
+                    if val:
+                        val = val.partition('@')[0]
+                        col = to_color(val)
+                        if col is not None:
+                            setattr(cp, attr, col)
+                    else:
+                        with suppress(TypeError):
+                            setattr(cp, attr, None)
+                else:
+                    if 0 <= colnum <= 255:
+                        val = val.partition('@')[0]
+                        col = to_color(val)
+                        if col is not None:
+                            cp.set_color(colnum, color_as_int(col))
+        else:
+            if attr:
+                delattr(cp, attr)
+            else:
+                if 0 <= colnum <= 255:
+                    cp.set_color(colnum, get_options().color_table[colnum])
+    if responses:
+        payload = ';'.join(f'{k}={v}' for k, v in responses.items())
+        return f'{code};{payload}'
+    return ''
+
+
+class EdgeWidths:
+    left: float | None
+    top: float | None
+    right: float | None
+    bottom: float | None
+
+    def __init__(self, serialized: dict[str, float | None] | None = None):
         if serialized is not None:
             self.left = serialized['left']
             self.right = serialized['right']
@@ -487,7 +559,7 @@ class EdgeWidths:
         else:
             self.left = self.top = self.right = self.bottom = None
 
-    def serialize(self) -> Dict[str, Optional[float]]:
+    def serialize(self) -> dict[str, float | None]:
         return {'left': self.left, 'right': self.right, 'top': self.top, 'bottom': self.bottom}
 
     def copy(self) -> 'EdgeWidths':
@@ -497,7 +569,7 @@ class EdgeWidths:
 class GlobalWatchers:
 
     def __init__(self) -> None:
-        self.options_spec: Optional[Dict[str, str]] = None
+        self.options_spec: dict[str, str] | None = None
         self.ans = Watchers()
         self.extra = ''
 
@@ -546,35 +618,38 @@ class Window:
         tab: TabType,
         child: ChildType,
         args: CLIOptions,
-        override_title: Optional[str] = None,
+        override_title: str | None = None,
         copy_colors_from: Optional['Window'] = None,
-        watchers: Optional[Watchers] = None,
+        watchers: Watchers | None = None,
         allow_remote_control: bool = False,
-        remote_control_passwords: Optional[Dict[str, Sequence[str]]] = None,
+        remote_control_passwords: dict[str, Sequence[str]] | None = None,
     ):
         if watchers:
             self.watchers = watchers
             self.watchers.add(global_watchers())
         else:
             self.watchers = global_watchers().copy()
+        self.keys_redirected_till_ready_from: int = 0
         self.last_focused_at = 0.
         self.is_focused: bool = False
+        self.progress = Progress()
         self.last_resized_at = 0.
         self.started_at = monotonic()
         self.created_at = time_ns()
-        self.current_remote_data: List[str] = []
+        self.clear_progress_timer: int = 0
+        self.current_remote_data: list[str] = []
         self.current_mouse_event_button = 0
-        self.current_clipboard_read_ask: Optional[bool] = None
-        self.prev_osc99_cmd = NotificationCommand()
+        self.current_clipboard_read_ask: bool | None = None
         self.last_cmd_output_start_time = 0.
+        self.last_cmd_end_notification: tuple[int, 'OnlyWhen'] | None = None
         self.open_url_handler: 'OpenUrlHandler' = None
         self.last_cmd_cmdline = ''
         self.last_cmd_exit_status = 0
-        self.actions_on_close: List[Callable[['Window'], None]] = []
-        self.actions_on_focus_change: List[Callable[['Window', bool], None]] = []
-        self.actions_on_removal: List[Callable[['Window'], None]] = []
-        self.current_marker_spec: Optional[Tuple[str, Union[str, Tuple[Tuple[int, str], ...]]]] = None
-        self.kitten_result_processors: List[Callable[['Window', Any], None]] = []
+        self.actions_on_close: list[Callable[['Window'], None]] = []
+        self.actions_on_focus_change: list[Callable[['Window', bool], None]] = []
+        self.actions_on_removal: list[Callable[['Window'], None]] = []
+        self.current_marker_spec: tuple[str, str | tuple[tuple[int, str], ...]] | None = None
+        self.kitten_result_processors: list[Callable[['Window', Any], None]] = []
         self.child_is_launched = False
         self.last_reported_pty_size = (-1, -1, -1, -1)
         self.needs_attention = False
@@ -583,17 +658,17 @@ class Window:
         self.default_title = os.path.basename(child.argv[0] or appname)
         self.child_title = self.default_title
         self.title_stack: Deque[str] = deque(maxlen=10)
-        self.user_vars: Dict[str, str] = {}
+        self.user_vars: dict[str, str] = {}
         self.id: int = add_window(tab.os_window_id, tab.id, self.title)
         self.clipboard_request_manager = ClipboardRequestManager(self.id)
         self.margin = EdgeWidths()
         self.padding = EdgeWidths()
-        self.kitten_result: Optional[Dict[str, Any]] = None
+        self.kitten_result: dict[str, Any] | None = None
         if not self.id:
             raise Exception(f'No tab with id: {tab.id} in OS Window: {tab.os_window_id} was found, or the window counter wrapped')
         self.tab_id = tab.id
         self.os_window_id = tab.os_window_id
-        self.tabref: Callable[[], Optional[TabType]] = weakref.ref(tab)
+        self.tabref: Callable[[], TabType | None] = weakref.ref(tab)
         self.destroyed = False
         self.geometry: WindowGeometry = WindowGeometry(0, 0, 0, 0, 0, 0)
         self.needs_layout = True
@@ -604,12 +679,10 @@ class Window:
         self.screen: Screen = Screen(self, 24, 80, opts.scrollback_lines, cell_width, cell_height, self.id)
         if copy_colors_from is not None:
             self.screen.copy_colors_from(copy_colors_from.screen)
-        else:
-            setup_colors(self.screen, opts)
         self.remote_control_passwords = remote_control_passwords
         self.allow_remote_control = allow_remote_control
 
-    def remote_control_allowed(self, pcmd: Dict[str, Any], extra_data: Dict[str, Any]) -> bool:
+    def remote_control_allowed(self, pcmd: dict[str, Any], extra_data: dict[str, Any]) -> bool:
         if not self.allow_remote_control:
             return False
         from .remote_control import remote_control_allowed
@@ -665,7 +738,7 @@ class Window:
             self.effective_padding('left'), self.effective_padding('top'),
             self.effective_padding('right'), self.effective_padding('bottom'))
 
-    def patch_edge_width(self, which: str, edge: EdgeLiteral, val: Optional[float]) -> None:
+    def patch_edge_width(self, which: str, edge: EdgeLiteral, val: float | None) -> None:
         q = self.padding if which == 'padding' else self.margin
         setattr(q, edge, val)
         if q is self.padding:
@@ -680,9 +753,8 @@ class Window:
         return int(val)
 
     def apply_options(self, is_active: bool) -> None:
-        opts = get_options()
         self.update_effective_padding()
-        setup_colors(self.screen, opts)
+        self.screen.color_profile.reload_from_opts()
 
     @property
     def title(self) -> str:
@@ -710,9 +782,10 @@ class Window:
             'columns': self.screen.columns,
             'user_vars': self.user_vars,
             'created_at': self.created_at,
+            'in_alternate_screen': self.screen.is_using_alternate_linebuf(),
         }
 
-    def serialize_state(self) -> Dict[str, Any]:
+    def serialize_state(self) -> dict[str, Any]:
         ans = {
             'version': 1,
             'id': self.id,
@@ -747,7 +820,7 @@ class Window:
         return tab.overlay_parent(self)
 
     @property
-    def current_colors(self) -> Dict[str, Optional[int]]:
+    def current_colors(self) -> dict[str, int | None | tuple[tuple[Color, float], ...]]:
         return self.screen.color_profile.as_dict()
 
     @property
@@ -781,7 +854,7 @@ class Window:
             return False
         return False
 
-    def matches_query(self, field: str, query: str, active_tab: Optional[TabType] = None, self_window: Optional['Window'] = None) -> bool:
+    def matches_query(self, field: str, query: str, active_tab: TabType | None = None, self_window: Optional['Window'] = None) -> bool:
         if field in ('num', 'recent'):
             if active_tab is not None:
                 try:
@@ -818,7 +891,7 @@ class Window:
             t = get_boss().active_tab
             if t is None:
                 return False
-            gid: Optional[int] = None
+            gid: int | None = None
             if query == 'left':
                 gid = t.neighboring_group_id("left")
             elif query == 'right':
@@ -862,6 +935,8 @@ class Window:
             boss = get_boss()
             boss.child_monitor.resize_pty(self.id, *current_pty_size)
             self.last_resized_at = monotonic()
+            self.last_reported_pty_size = current_pty_size
+            self.notify_child_of_resize()
             if not self.child_is_launched:
                 self.child.mark_terminal_ready()
                 self.child_is_launched = True
@@ -871,7 +946,6 @@ class Window:
                     print(f'[{now:.3f}] Child launched', file=sys.stderr)
             elif boss.args.debug_rendering:
                 print(f'[{monotonic():.3f}] SIGWINCH sent to child in window: {self.id} with size: {current_pty_size}', file=sys.stderr)
-            self.last_reported_pty_size = current_pty_size
         else:
             mark_os_window_dirty(self.os_window_id)
 
@@ -927,11 +1001,16 @@ class Window:
             sk = sk.resolve_kitty_mod(km)
             events.append(KeyEvent(key=sk.key, mods=sk.mods, action=GLFW_REPEAT if human_key == prev else GLFW_PRESS))
             prev = human_key
+        scroll_needed = False
         for ev in events + [KeyEvent(key=x.key, mods=x.mods, action=GLFW_RELEASE) for x in reversed(events)]:
             enc = self.encoded_key(ev)
             if enc:
                 self.write_to_child(enc)
+                if ev.action != GLFW_RELEASE and not is_modifier_key(ev.key):
+                    scroll_needed = True
                 passthrough = False
+        if scroll_needed:
+            self.scroll_end()
         return passthrough
 
     def send_key_sequence(self, *keys: KeyEvent, synthesize_release_events: bool = True) -> None:
@@ -946,13 +1025,14 @@ class Window:
                     self.write_to_child(enc)
 
     @ac('debug', 'Show a dump of the current lines in the scrollback + screen with their line attributes')
-    def dump_lines_with_attrs(self) -> None:
-        strings: List[str] = []
-        self.screen.dump_lines_with_attrs(strings.append)
+    def dump_lines_with_attrs(self, which_screen: Literal['main', 'alternate', 'current'] = 'current') -> None:
+        strings: list[str] = []
+        ws = 0 if which_screen == 'main' else (1 if which_screen == 'alternate' else -1)
+        self.screen.dump_lines_with_attrs(strings.append, ws)
         text = ''.join(strings)
         get_boss().display_scrollback(self, text, title='Dump of lines', report_cursor=False)
 
-    def write_to_child(self, data: Union[str, bytes]) -> None:
+    def write_to_child(self, data: str | bytes) -> None:
         if data:
             if isinstance(data, str):
                 data = data.encode('utf-8')
@@ -965,7 +1045,7 @@ class Window:
         if t is not None:
             t.title_changed(self)
 
-    def set_title(self, title: Optional[str]) -> None:
+    def set_title(self, title: str | None) -> None:
         if title:
             title = sanitize_title(title)
         self.override_title = title or None
@@ -989,7 +1069,7 @@ class Window:
             map f3 set_window_title " "
         '''
     )
-    def set_window_title(self, title: Optional[str] = None) -> None:
+    def set_window_title(self, title: str | None = None) -> None:
         if title is not None and title not in ('" "', "' '"):
             if title in ('""', "''"):
                 title = ''
@@ -1002,7 +1082,7 @@ class Window:
             _('Enter the new title for this window below. An empty title will cause the default title to be used.'),
             self.set_title, window=self, initial_value=prefilled)
 
-    def set_user_var(self, key: str, val: Optional[Union[str, bytes]]) -> None:
+    def set_user_var(self, key: str, val: str | bytes | None) -> None:
         key = sanitize_control_codes(key).replace('\n', ' ')
         self.user_vars.pop(key, None)  # ensure key will be newest in user_vars even if already present
         if len(self.user_vars) > 64:  # dont store too many user vars
@@ -1034,11 +1114,35 @@ class Window:
                 log_error(f'Ignoring unknown OSC 777: {raw_data}')
                 return  # unknown OSC 777
             raw_data = raw_data[len('notify;'):]
-        cmd = handle_notification_cmd(osc_code, raw_data, self.id, self.prev_osc99_cmd)
-        if cmd is not None and osc_code == 99:
-            self.prev_osc99_cmd = cmd
+        if osc_code == 9 and raw_data.startswith('4;'):
+            # This is probably the ConEmu "progress reporting" conflicting
+            # implementation which sadly some thoughtless people have
+            # implemented in unix CLI programs.
+            # See for example: https://github.com/kovidgoyal/kitty/issues/8011
+            try:
+                parts = tuple(map(int, raw_data.split(';')))[1:]
+            except Exception:
+                log_error(f'Ignoring malmormed OSC 9;4 progress report: {raw_data!r}')
+                return
+            self.progress.update(*parts[:2])
+            if (tab := self.tabref()) is not None:
+                tab.update_progress()
+            self.clear_progress_if_needed()
+            return
+        get_boss().notification_manager.handle_notification_cmd(self.id, osc_code, raw_data)
 
-    def on_mouse_event(self, event: Dict[str, Any]) -> bool:
+    def clear_progress_if_needed(self, timer_id: int | None = None) -> None:
+        # Clear stuck or completed progress
+        if timer_id is not None:  # this is a timer callback
+            self.clear_progress_timer = 0
+        if self.progress.clear_progress():
+            if (tab := self.tabref()) is not None:
+                tab.update_progress()
+        else:
+            if not self.clear_progress_timer:
+                self.clear_progress_timer = add_timer(self.clear_progress_if_needed, 1.0, False)
+
+    def on_mouse_event(self, event: dict[str, Any]) -> bool:
         event['mods'] = event.get('mods', 0) & mod_mask
         ev = MouseEvent(**event)
         self.current_mouse_event_button = ev.button
@@ -1047,7 +1151,7 @@ class Window:
             return False
         return get_boss().combine(action, window_for_dispatch=self, dispatch_type='MouseEvent')
 
-    def open_url(self, url: str, hyperlink_id: int, cwd: Optional[str] = None) -> None:
+    def open_url(self, url: str, hyperlink_id: int, cwd: str | None = None) -> None:
         boss = get_boss()
         try:
             if self.open_url_handler and self.open_url_handler(boss, self, url, hyperlink_id, cwd or ''):
@@ -1084,7 +1188,7 @@ class Window:
                 return
         boss.open_url(url, cwd=cwd)
 
-    def hyperlink_open_confirmed(self, url: str, cwd: Optional[str], q: str) -> None:
+    def hyperlink_open_confirmed(self, url: str, cwd: str | None, q: str) -> None:
         if q == 'o':
             get_boss().open_url(url, cwd=cwd)
         elif q == 'c':
@@ -1096,7 +1200,7 @@ class Window:
 
         from .utils import SSHConnectionData
         args = self.ssh_kitten_cmdline()
-        conn_data: Union[None, List[str], SSHConnectionData] = None
+        conn_data: None | list[str] | SSHConnectionData = None
         if args:
             ssh_cmdline = sorted(self.child.foreground_processes, key=lambda p: p['pid'])[-1]['cmdline'] or ['']
             if 'ControlPath=' in ' '.join(ssh_cmdline):
@@ -1141,11 +1245,17 @@ class Window:
                 tab = self.tabref()
                 if tab is not None:
                     tab.relayout_borders()
+            if self.last_cmd_end_notification is not None:
+                from .notifications import OnlyWhen
+                opts = get_options()
+                if self.last_cmd_end_notification[1] in (OnlyWhen.unfocused, OnlyWhen.invisible) and 'focus' in opts.notify_on_cmd_finish.clear_on:
+                    get_boss().notification_manager.close_notification(self.last_cmd_end_notification[0])
+                    self.last_cmd_end_notification = None
         elif self.os_window_id == current_focused_os_window_id():
             # Cancel IME composition after loses focus
             update_ime_position_for_window(self.id, False, -1)
 
-    def title_changed(self, new_title: Optional[memoryview], is_base64: bool = False) -> None:
+    def title_changed(self, new_title: memoryview | None, is_base64: bool = False) -> None:
         self.child_title = process_title_from_child(new_title or memoryview(b''), is_base64, self.default_title)
         self.call_watchers(self.watchers.on_title_change, {'title': self.child_title, 'from_child': True})
         if self.override_title is None:
@@ -1186,74 +1296,108 @@ class Window:
                     tab.relayout_borders()
                 tab.on_bell(self)
 
-    def change_colors(self, changes: Dict[DynamicColor, Optional[str]]) -> None:
-        dirtied = default_bg_changed = False
-
-        def item(raw: Optional[str]) -> int:
-            if raw is None:
-                return 0
-            v = to_color(raw)
-            if v is None:
-                return 0
-            return 0xff000000 | int(v)
-
-        for which, val_ in changes.items():
-            val = item(val_)
-            dirtied = True
-            setattr(self.screen.color_profile, which.name, val)
-            if which.name == 'default_bg':
-                default_bg_changed = True
-        if dirtied:
-            self.screen.mark_as_dirty()
-        if default_bg_changed:
-            get_boss().default_bg_changed_for(self.id)
-
     def color_profile_popped(self, bg_changed: bool) -> None:
         if bg_changed:
-            get_boss().default_bg_changed_for(self.id)
+            get_boss().default_bg_changed_for(self.id, via_escape_code=True)
 
-    def report_color(self, code: str, r: int, g: int, b: int) -> None:
+    def report_color(self, code: str, col: Color) -> None:
+        r, g, b = col.red, col.green, col.blue
         r |= r << 8
         g |= g << 8
         b |= b << 8
         self.screen.send_escape_code_to_child(ESC_OSC, f'{code};rgb:{r:04x}/{g:04x}/{b:04x}')
 
-    def report_notification_activated(self, identifier: str) -> None:
-        identifier = sanitize_identifier_pat().sub('', identifier)
-        self.screen.send_escape_code_to_child(ESC_OSC, f'99;i={identifier};')
+    def notify_child_of_resize(self) -> None:
+        pty_size = self.last_reported_pty_size
+        if pty_size[0] > -1 and self.screen.in_band_resize_notification:
+            self.screen.send_escape_code_to_child(ESC_CSI, f'48;{pty_size[0]};{pty_size[1]};{pty_size[3]};{pty_size[2]}t')
 
+    def color_control(self, code: int, value: str | bytes | memoryview = '') -> None:
+        response = color_control(self.screen.color_profile, code, value)
+        if response:
+            self.screen.send_escape_code_to_child(ESC_OSC, response)
 
-    def set_dynamic_color(self, code: int, value: Union[str, bytes, memoryview] = '') -> None:
+    def set_dynamic_color(self, code: int, value: str | bytes | memoryview = '') -> None:
         if isinstance(value, (bytes, memoryview)):
             value = str(value, 'utf-8', 'replace')
         if code == 22:
             ret = set_pointer_shape(self.screen, value, self.os_window_id)
             if ret:
-                self.screen.send_escape_code_to_child(ESC_OSC, '22:' + ret)
-        color_changes: Dict[DynamicColor, Optional[str]] = {}
+                self.screen.send_escape_code_to_child(ESC_OSC, '22;' + ret)
+            return
+
+        dirtied = default_bg_changed = False
+        def change(which: DynamicColor, val: str) -> None:
+            nonlocal dirtied, default_bg_changed
+            dirtied = True
+            if which.name == 'default_bg':
+                default_bg_changed = True
+            v = to_color(val) if val else None
+            if v is None:
+                delattr(self.screen.color_profile, which.name)
+            else:
+                setattr(self.screen.color_profile, which.name, v)
+
         for val in value.split(';'):
             w = DYNAMIC_COLOR_CODES.get(code)
             if w is not None:
                 if val == '?':
-                    col = getattr(self.screen.color_profile, w.name)
-                    self.report_color(str(code), col >> 16, (col >> 8) & 0xff, col & 0xff)
+                    col = getattr(self.screen.color_profile, w.name) or Color()
+                    self.report_color(str(code), col)
                 else:
-                    q = None if code >= 100 else val
-                    color_changes[w] = q
+                    q = '' if code >= 100 else val
+                    change(w, q)
             code += 1
-        if color_changes:
-            self.change_colors(color_changes)
+        if dirtied:
+            self.screen.mark_as_dirty()
+        if default_bg_changed:
+            get_boss().default_bg_changed_for(self.id, via_escape_code=True)
 
-    def set_color_table_color(self, code: int, bvalue: Optional[memoryview] = None) -> None:
+    @property
+    def is_dark(self) -> bool:
+        return self.screen.color_profile.default_bg.is_dark
+
+    def on_color_scheme_preference_change(self, via_escape_code: bool = False) -> None:
+        if self.screen.color_preference_notification and not via_escape_code:
+            self.report_color_scheme_preference()
+        self.call_watchers(self.watchers.on_color_scheme_preference_change, {
+            'is_dark': self.is_dark, 'via_escape_code': via_escape_code
+        })
+
+    def report_color_scheme_preference(self) -> None:
+        n = 1 if self.is_dark else 2
+        self.screen.send_escape_code_to_child(ESC_CSI, f'?997;{n}n')
+
+    def set_color_table_color(self, code: int, bvalue: memoryview | None = None) -> None:
         value = str(bvalue or b'', 'utf-8', 'replace')
         cp = self.screen.color_profile
+
+        def parse_color_set(raw: str) -> Generator[tuple[int, int | None], None, None]:
+            parts = raw.split(';')
+            lp = len(parts)
+            if lp % 2 != 0:
+                return
+            for c_, spec in [parts[i:i + 2] for i in range(0, len(parts), 2)]:
+                try:
+                    c = int(c_)
+                    if c < 0 or c > 255:
+                        continue
+                    if spec == '?':
+                        yield c, None
+                    else:
+                        q = to_color(spec)
+                        if q is not None:
+                            yield c, color_as_int(q)
+                except Exception:
+                    continue
+
         if code == 4:
             changed = False
             for c, val in parse_color_set(value):
                 if val is None:  # color query
                     qc = self.screen.color_profile.as_color((c << 8) | 1)
                     assert qc is not None
-                    self.report_color(f'4;{c}', qc.red, qc.green, qc.blue)
+                    self.report_color(f'4;{c}', qc)
                 else:
                     changed = True
                     cp.set_color(c, val)
@@ -1273,7 +1417,7 @@ class Window:
             self.refresh()
 
     def request_capabilities(self, q: str) -> None:
-        for result in get_capabilities(q, get_options()):
+        for result in get_capabilities(q, get_options(), self.id, self.os_window_id):
             self.screen.send_escape_code_to_child(ESC_DCS, result)
 
     def handle_remote_cmd(self, cmd: memoryview) -> None:
@@ -1309,6 +1453,10 @@ class Window:
         tab = boss.tab_for_window(self)
         if tab is not None:
             tab.move_window_to_top_of_group(self)
+        if self.keys_redirected_till_ready_from:
+            set_redirect_keys_to_overlay(self.os_window_id, self.tab_id, self.keys_redirected_till_ready_from, 0)
+            buffer_keys_in_window(self.os_window_id, self.tab_id, self.id, False)
+            self.keys_redirected_till_ready_from = 0
 
     def append_remote_data(self, msgb: memoryview) -> str:
         if not msgb:
@@ -1382,13 +1530,20 @@ class Window:
         text = process_remote_print(msg)
         print(text, end='', flush=True)
 
+    def handle_restore_cursor_appearance(self, msg: memoryview | None = None) -> None:
+        opts = get_options()
+        self.screen.cursor.blink = opts.cursor_blink_interval[0] != 0
+        self.screen.cursor.shape = opts.cursor_shape
+        self.screen.cursor_visible = True
+        delattr(self.screen.color_profile, 'cursor_color')
+
     def send_cmd_response(self, response: Any) -> None:
         self.screen.send_escape_code_to_child(ESC_DCS, '@kitty-cmd' + json.dumps(response))
 
     def file_transmission(self, data: memoryview) -> None:
         self.file_transmission_control.handle_serialized_command(data)
 
-    def clipboard_control(self, data: memoryview, is_partial: Optional[bool] = False) -> None:
+    def clipboard_control(self, data: memoryview, is_partial: bool | None = False) -> None:
         if is_partial is None:
             self.clipboard_request_manager.parse_osc_5522(data)
         else:
@@ -1408,49 +1563,46 @@ class Window:
     def handle_cmd_end(self, exit_status: str = '') -> None:
         if self.last_cmd_output_start_time == 0.:
             return
-        self.last_cmd_output_start_time = 0.
         try:
             self.last_cmd_exit_status = int(exit_status)
         except Exception:
             self.last_cmd_exit_status = 0
         end_time = monotonic()
         last_cmd_output_duration = end_time - self.last_cmd_output_start_time
+        self.last_cmd_output_start_time = 0.
 
         self.call_watchers(self.watchers.on_cmd_startstop, {
             "is_start": False, "time": end_time, 'cmdline': self.last_cmd_cmdline, 'exit_status': self.last_cmd_exit_status})
 
         opts = get_options()
-        when, duration, action, notify_cmdline = opts.notify_on_cmd_finish
+        when, duration, action, notify_cmdline, _ = opts.notify_on_cmd_finish
 
         if last_cmd_output_duration >= duration and when != 'never':
-            cmd = NotificationCommand()
+            from .notifications import OnlyWhen
+            nm = get_boss().notification_manager
+            cmd = nm.create_notification_cmd()
             cmd.title = 'kitty'
             s = self.last_cmd_cmdline.replace('\\\n', ' ')
             cmd.body = f'Command {s} finished with status: {exit_status}.\nClick to focus.'
-            cmd.actions = 'focus'
             cmd.only_when = OnlyWhen(when)
+            if not nm.is_notification_allowed(cmd, self.id):
+                return
             if action == 'notify':
-                notify_with_command(cmd, self.id)
+                if self.last_cmd_end_notification is not None:
+                    if 'next' in opts.notify_on_cmd_finish.clear_on:
+                        nm.close_notification(self.last_cmd_end_notification[0])
+                    self.last_cmd_end_notification = None
+                notification_id = nm.notify_with_command(cmd, self.id)
+                if notification_id is not None:
+                    self.last_cmd_end_notification = notification_id, cmd.only_when
             elif action == 'bell':
-                class Bell(NotifyImplementation):
-                    def __init__(self, window_id: int):
-                        self.window_id = window_id
-                    def __call__(self, title: str, body: str, identifier: str, urgency: Urgency = Urgency.Normal) -> None:
-                        w = get_boss().window_id_map.get(self.window_id)
-                        if w:
-                            w.screen.bell()
-                notify_with_command(cmd, self.id, notify_implementation=Bell(self.id))
+                self.screen.bell()
             elif action == 'command':
-                class Run(NotifyImplementation):
-                    def __init__(self, last_cmd_cmdline: str):
-                        self.last_cmd_cmdline = last_cmd_cmdline
-                    def __call__(self, title: str, body: str, identifier: str, urgency: Urgency = Urgency.Normal) -> None:
-                        open_cmd([x.replace('%c', self.last_cmd_cmdline).replace('%s', exit_status) for x in notify_cmdline])
-                notify_with_command(cmd, self.id, notify_implementation=Run(self.last_cmd_cmdline))
+                open_cmd([x.replace('%c', self.last_cmd_cmdline).replace('%s', exit_status) for x in notify_cmdline])
             else:
                 raise ValueError(f'Unknown action in option `notify_on_cmd_finish`: {action}')
 
-    def cmd_output_marking(self, is_start: Optional[bool], cmdline: str = '') -> None:
+    def cmd_output_marking(self, is_start: bool | None, cmdline: str = '') -> None:
         if is_start:
             start_time = monotonic()
             self.last_cmd_output_start_time = start_time
@@ -1548,7 +1700,7 @@ class Window:
     def has_selection(self) -> bool:
         return self.screen.has_selection()
 
-    def call_watchers(self, which: Iterable[Watcher], data: Dict[str, Any]) -> None:
+    def call_watchers(self, which: Iterable[Watcher], data: dict[str, Any]) -> None:
         boss = get_boss()
         for w in which:
             try:
@@ -1583,17 +1735,17 @@ class Window:
     def cmd_output(self, which: CommandOutput = CommandOutput.last_run, as_ansi: bool = False, add_wrap_markers: bool = False) -> str:
         return cmd_output(self.screen, which, as_ansi, add_wrap_markers)
 
-    def get_cwd_of_child(self, oldest: bool = False) -> Optional[str]:
+    def get_cwd_of_child(self, oldest: bool = False) -> str | None:
         return self.child.get_foreground_cwd(oldest) or self.child.current_cwd
 
-    def get_cwd_of_root_child(self) -> Optional[str]:
+    def get_cwd_of_root_child(self) -> str | None:
         return self.child.current_cwd
 
     def get_exe_of_child(self, oldest: bool = False) -> str:
         return self.child.get_foreground_exe(oldest) or self.child.argv[0]
 
     @property
-    def cwd_of_child(self) -> Optional[str]:
+    def cwd_of_child(self) -> str | None:
         return self.get_cwd_of_child()
 
     @property
@@ -1612,7 +1764,7 @@ class Window:
                 return True
         return False
 
-    def ssh_kitten_cmdline(self) -> List[str]:
+    def ssh_kitten_cmdline(self) -> list[str]:
         from kittens.ssh.utils import is_kitten_cmdline
         for p in self.child.foreground_processes:
             q = list(p['cmdline'] or ())
@@ -1704,13 +1856,13 @@ class Window:
         if confirmed:
             self.paste_text(btext)
 
-    def paste_bytes(self, text: Union[str, bytes]) -> None:
+    def paste_bytes(self, text: str | bytes) -> None:
         # paste raw bytes without any processing
         if isinstance(text, str):
             text = text.encode('utf-8')
         self.screen.paste_bytes(text)
 
-    def paste_text(self, text: Union[str, bytes]) -> None:
+    def paste_text(self, text: str | bytes) -> None:
         if text and not self.destroyed:
             if isinstance(text, str):
                 text = text.encode('utf-8')
@@ -1728,6 +1880,10 @@ class Window:
             self.screen.reset()
         else:
             self.screen.erase_in_display(3 if scrollback else 2, False)
+
+    def current_mouse_position(self) -> Optional['MousePosition']:
+        ' Return the last position at which a mouse event was received by this window '
+        return get_mouse_data_for_window(self.os_window_id, self.tab_id, self.id)
 
     # actions {{{
 
@@ -1829,42 +1985,42 @@ class Window:
         self.screen.clear_selection()
 
     @ac('sc', 'Scroll up by one line when in main screen. To scroll by different amounts, you can map the remote_control scroll-window action.')
-    def scroll_line_up(self) -> Optional[bool]:
+    def scroll_line_up(self) -> bool | None:
         if self.screen.is_main_linebuf():
             self.screen.scroll(SCROLL_LINE, True)
             return None
         return True
 
     @ac('sc', 'Scroll down by one line when in main screen. To scroll by different amounts, you can map the remote_control scroll-window action.')
-    def scroll_line_down(self) -> Optional[bool]:
+    def scroll_line_down(self) -> bool | None:
         if self.screen.is_main_linebuf():
             self.screen.scroll(SCROLL_LINE, False)
             return None
         return True
 
     @ac('sc', 'Scroll up by one page when in main screen. To scroll by different amounts, you can map the remote_control scroll-window action.')
-    def scroll_page_up(self) -> Optional[bool]:
+    def scroll_page_up(self) -> bool | None:
         if self.screen.is_main_linebuf():
             self.screen.scroll(SCROLL_PAGE, True)
             return None
         return True
 
     @ac('sc', 'Scroll down by one page when in main screen. To scroll by different amounts, you can map the remote_control scroll-window action.')
-    def scroll_page_down(self) -> Optional[bool]:
+    def scroll_page_down(self) -> bool | None:
         if self.screen.is_main_linebuf():
             self.screen.scroll(SCROLL_PAGE, False)
             return None
         return True
 
     @ac('sc', 'Scroll to the top of the scrollback buffer when in main screen')
-    def scroll_home(self) -> Optional[bool]:
+    def scroll_home(self) -> bool | None:
         if self.screen.is_main_linebuf():
             self.screen.scroll(SCROLL_FULL, True)
             return None
         return True
 
     @ac('sc', 'Scroll to the bottom of the scrollback buffer when in main screen')
-    def scroll_end(self) -> Optional[bool]:
+    def scroll_end(self) -> bool | None:
         if self.screen.is_main_linebuf():
             self.screen.scroll(SCROLL_FULL, False)
             return None
@@ -1882,7 +2038,7 @@ class Window:
             map ctrl+n scroll_to_prompt 1   # jump to next
             map ctrl+o scroll_to_prompt 0   # jump to last visited
         ''')
-    def scroll_to_prompt(self, num_of_prompts: int = -1) -> Optional[bool]:
+    def scroll_to_prompt(self, num_of_prompts: int = -1) -> bool | None:
         if self.screen.is_main_linebuf():
             self.screen.scroll_to_prompt(num_of_prompts)
             return None
@@ -1890,7 +2046,7 @@ class Window:
 
     @ac('sc', 'Scroll prompt to the top of the screen, filling screen with empty lines, when in main screen.'
         ' To avoid putting the lines above the prompt into the scrollback use scroll_prompt_to_top y')
-    def scroll_prompt_to_top(self, clear_scrollback: bool = False) -> Optional[bool]:
+    def scroll_prompt_to_top(self, clear_scrollback: bool = False) -> bool | None:
         if self.screen.is_main_linebuf():
             self.screen.scroll_until_cursor_prompt(not clear_scrollback)
             if self.screen.scrolled_by > 0:
@@ -1899,14 +2055,14 @@ class Window:
         return True
 
     @ac('sc', 'Scroll prompt to the bottom of the screen, filling in extra lines from the scrollback buffer, when in main screen')
-    def scroll_prompt_to_bottom(self) -> Optional[bool]:
+    def scroll_prompt_to_bottom(self) -> bool | None:
         if self.screen.is_main_linebuf():
             self.screen.scroll_prompt_to_bottom()
             return None
         return True
 
     @ac('mk', 'Toggle the current marker on/off')
-    def toggle_marker(self, ftype: str, spec: Union[str, Tuple[Tuple[int, str], ...]], flags: int) -> None:
+    def toggle_marker(self, ftype: str, spec: str | tuple[tuple[int, str], ...], flags: int) -> None:
         from .marks import marker_from_spec
         key = ftype, spec
         if key == self.current_marker_spec:
@@ -1915,7 +2071,7 @@ class Window:
         self.screen.set_marker(marker_from_spec(ftype, spec, flags))
         self.current_marker_spec = key
 
-    def set_marker(self, spec: Union[str, Sequence[str]]) -> None:
+    def set_marker(self, spec: str | Sequence[str]) -> None:
         from .marks import marker_from_spec
         from .options.utils import parse_marker_spec, toggle_marker
         if isinstance(spec, str):

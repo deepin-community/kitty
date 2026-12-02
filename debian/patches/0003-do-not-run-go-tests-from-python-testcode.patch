@@ -7,7 +7,7 @@ Use dh-golang's buildsystem to test instead of kitty's upstream system
 
 --- a/kitty_tests/main.py
 +++ b/kitty_tests/main.py
-@@ -266,10 +266,7 @@
+@@ -261,10 +261,7 @@
          type_check()
      go_pkgs = reduce_go_pkgs(args.module, args.name)
      os.environ['ASAN_OPTIONS'] = 'detect_leaks=0'  # ensure subprocesses dont fail because of leak detection
