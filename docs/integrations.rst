@@ -26,6 +26,18 @@ A terminal PDF/DJVU/CBR viewer
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 A terminal PDF viewer
 
+.. _tool_fancy_cat:
+
+`fancy-cat <https://github.com/freref/fancy-cat>`_
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+A terminal PDF viewer
+
+.. _tool_meowpdf:
+
+`meowpdf <https://github.com/monoamine11231/meowpdf>`_
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+A terminal PDF viewer with GUI-like usage and Vim-like keybindings written in Rust
+
 .. _tool_mdcat:
 
 `mdcat <https://github.com/lunaryorn/mdcat>`_
@@ -52,6 +64,13 @@ graphics protocol.
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 Blazing fast terminal file manager, with built-in kitty graphics protocol support
 (implemented both Classic protocol and Unicode placeholders).
+
+.. _tool_clifm:
+
+`clifm <https://github.com/leo-arch/clifm>`__
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+The shell-like, command line terminal file manager, uses the kitty graphics and
+keyboard protocols.
 
 .. _tool_hunter:
 
@@ -100,10 +119,19 @@ base application that uses kitty's graphics protocol for images.
 A text mode WWW browser that supports kitty's graphics protocol to display
 images.
 
+.. _tool_awrit:
+
 `awrit <https://github.com/chase/awrit>`__
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 A full Chromium based web browser running in the terminal using kitty's
 graphics protocol.
+
+.. _tool_chawan:
+
+`chawan <https://sr.ht/~bptato/chawan/>`__
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+A text mode WWW browser that supports kitty's graphics protocol to display
+images.
 
 .. _tool_mpv:
 
@@ -132,9 +160,13 @@ protocol
 
 .. _tool_matplotlib:
 
-`matplotlib <https://github.com/jktr/matplotlib-backend-kitty>`_
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-Show matplotlib plots directly in kitty
+matplotlib
+^^^^^^^^^^^^^^
+
+There exist multiple backends for matplotlib to draw images directly in kitty.
+
+* `matplotlib-backend-kitty <https://github.com/jktr/matplotlib-backend-kitty>`__
+* `kitcat <https://github.com/mil-ad/kitcat>`__
 
 .. _tool_KittyTerminalImage:
 
@@ -208,6 +240,13 @@ A tool to display weather information in your terminal with curl
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 View and manage the system clipboard under Wayland in your kitty terminal
 
+.. tool_nemu:
+
+`NEMU <https://github.com/nemuTUI/nemu>`__
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TUI for QEMU used to manage virtual machines, can display the Virtual Machine
+in the terminal using the kitty graphics protocol.
+
 Editor integration
 -----------------------
 
@@ -244,7 +283,7 @@ Allows easily running tests in a terminal window
 
 Various image viewing plugins for editors
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
+* `snacks.nvim <https://github.com/folke/snacks.nvim>`__ - Enables seamless inline images in various file formats within nvim
 * `image.nvim <https://github.com/3rd/image.nvim>`_ - Bringing images to neovim
 * `image_preview.nvim <https://github.com/adelarsq/image_preview.nvim/>`_ - Image preview for neovim
 * `hologram.nvim <https://github.com/edluffy/hologram.nvim>`_  - view images inside nvim
@@ -274,6 +313,14 @@ Keyboard based text selection for the kitty scrollback buffer.
 
 Miscellaneous
 ------------------
+
+.. tool_gattino:
+
+`gattino <https://github.com/salvozappa/gattino>`__
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Integrate kitty with an LLM to convert plain language prompts into shell
+commands.
 
 .. tool_kitty_smart_tab:
 

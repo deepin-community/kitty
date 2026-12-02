@@ -272,13 +272,15 @@ func write_unicode_placeholder(imgd *image_data) {
 		for c := 0; c < imgd.width_cells; c++ {
 			os.Stdout.WriteString(string(kitty.ImagePlaceholderChar) + string(images.NumberToDiacritic[r]) + string(images.NumberToDiacritic[c]) + id_char)
 		}
-		os.Stdout.WriteString("\n\r")
+		if r < imgd.height_cells-1 {
+			os.Stdout.WriteString("\n\r")
+		}
 	}
 }
 
 var seen_image_ids *utils.Set[uint32]
 
-func transmit_image(imgd *image_data) {
+func transmit_image(imgd *image_data, no_trailing_newline bool) {
 	if seen_image_ids == nil {
 		seen_image_ids = utils.NewSet[uint32](32)
 	}
@@ -406,7 +408,7 @@ func transmit_image(imgd *image_data) {
 			return
 		}
 	}
-	if imgd.move_to.x == 0 {
+	if imgd.move_to.x == 0 && !no_trailing_newline {
 		fmt.Println() // ensure cursor is on new line
 	}
 }

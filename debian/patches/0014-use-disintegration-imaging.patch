@@ -1,0 +1,27 @@
+From: Maytham Alsudany <maytham@debian.org>
+Forwarded: not-needed
+Description: Use disintegration/imaging
+ The security vulnerability in Debian's package has been fixed.
+
+--- a/kittens/icat/native.go
++++ b/kittens/icat/native.go
+@@ -13,7 +13,7 @@
+ 	"kitty/tools/utils/shm"
+ 
+ 	"github.com/edwvee/exiffix"
+-	"github.com/kovidgoyal/imaging"
++	"github.com/disintegration/imaging"
+ )
+ 
+ var _ = fmt.Print
+--- a/tools/utils/images/loading.go
++++ b/tools/utils/images/loading.go
+@@ -23,7 +23,7 @@
+ 	"kitty/tools/utils/shm"
+ 
+ 	"github.com/edwvee/exiffix"
+-	"github.com/kovidgoyal/imaging"
++	"github.com/disintegration/imaging"
+ )
+ 
+ var _ = fmt.Print

@@ -8,29 +8,15 @@
 #include "cleanup.h"
 #include "monotonic.h"
 #include "charsets.h"
+#include "control-codes.h"
 #include <structmember.h>
 #include "glfw-wrapper.h"
 #include "gl.h"
-#ifndef __APPLE__
+#ifdef __APPLE__
+#include "cocoa_window.h"
+#else
 #include "freetype_render_ui_text.h"
 #endif
-extern void cocoa_focus_window(void *w);
-extern long cocoa_window_number(void *w);
-extern void cocoa_create_global_menu(void);
-extern void cocoa_recreate_global_menu(void);
-extern void cocoa_system_beep(const char*);
-extern void cocoa_set_activation_policy(bool);
-extern bool cocoa_alt_option_key_pressed(unsigned long);
-extern void cocoa_toggle_secure_keyboard_entry(void);
-extern void cocoa_hide(void);
-extern void cocoa_clear_global_shortcuts(void);
-extern void cocoa_hide_others(void);
-extern void cocoa_minimize(void *w);
-extern void cocoa_set_uncaught_exception_handler(void);
-extern void cocoa_update_menu_bar_title(PyObject*);
-extern size_t cocoa_get_workspace_ids(void *w, size_t *workspace_ids, size_t array_sz);
-extern monotonic_t cocoa_cursor_blink_interval(void);
-
 #define debug debug_rendering
 
 typedef struct mouse_cursor {
@@ -61,16 +47,27 @@ get_platform_dependent_config_values(void *glfw_window) {
     }
 }
 
-static void
-on_system_color_scheme_change(GLFWColorScheme appearance) {
+static const char*
+appearance_name(GLFWColorScheme appearance) {
     const char *which = NULL;
     switch (appearance) {
         case GLFW_COLOR_SCHEME_NO_PREFERENCE: which = "no_preference"; break;
         case GLFW_COLOR_SCHEME_DARK: which = "dark"; break;
         case GLFW_COLOR_SCHEME_LIGHT: which = "light"; break;
     }
-    debug("system color-scheme changed to: %s\n", which);
-    call_boss(on_system_color_scheme_change, "s", which);
+    return which;
+}
+
+static void
+on_system_color_scheme_change(GLFWColorScheme appearance, bool is_initial_value) {
+    const char *which = appearance_name(appearance);
+    debug("system color-scheme changed to: %s is_initial_value: %d\n", which, is_initial_value);
+    call_boss(on_system_color_scheme_change, "sO", which, is_initial_value ? Py_True : Py_False);
+}
+
+static void
+on_clipboard_lost(GLFWClipboardType which) {
+    call_boss(on_clipboard_lost, "s", which == GLFW_CLIPBOARD ? "clipboard" : "primary");
 }
 
 static void
@@ -80,7 +77,7 @@ strip_csi_(const char *title, char *buf, size_t bufsz) {
     *dest = 0; *last = 0;
 
     for (; *title && dest < last; title++) {
-        const char ch = *title;
+        const unsigned char ch = *title;
         switch (state) {
             case NORMAL: {
                 if (ch == 0x1b) { state = IN_ESC; }
@@ -88,10 +85,16 @@ strip_csi_(const char *title, char *buf, size_t bufsz) {
             } break;
             case IN_ESC: {
                 if (ch == '[') { state = IN_CSI; }
-                else { state = NORMAL; }
+                else {
+                    if (ch >= ' ' && ch != DEL) *(dest++) = ch;
+                    state = NORMAL;
+                }
             } break;
             case IN_CSI: {
-                if (!(('0' <= ch && ch <= '9') || ch == ';' || ch == ':')) state = NORMAL;
+                if (!(('0' <= ch && ch <= '9') || ch == ';' || ch == ':')) {
+                    if (ch > DEL) *(dest++) = ch;  // UTF-8 multibyte
+                    state = NORMAL;
+                }
             } break;
         }
     }
@@ -118,12 +121,13 @@ request_tick_callback(void) {
 
 static void
 min_size_for_os_window(OSWindow *window, int *min_width, int *min_height) {
-    *min_width = MAX(8u, window->fonts_data->cell_width + 1);
-    *min_height = MAX(8u, window->fonts_data->cell_height + 1);
+    *min_width = MAX(8u, window->fonts_data->fcm.cell_width + 1);
+    *min_height = MAX(8u, window->fonts_data->fcm.cell_height + 1);
 }
 
 
 static void get_window_dpi(GLFWwindow *w, double *x, double *y);
+static void get_window_content_scale(GLFWwindow *w, float *xscale, float *yscale, double *xdpi, double *ydpi);
 
 void
 update_os_window_viewport(OSWindow *window, bool notify_boss) {
@@ -131,15 +135,16 @@ update_os_window_viewport(OSWindow *window, bool notify_boss) {
     glfwGetFramebufferSize(window->handle, &fw, &fh);
     glfwGetWindowSize(window->handle, &w, &h);
     double xdpi = window->fonts_data->logical_dpi_x, ydpi = window->fonts_data->logical_dpi_y, new_xdpi, new_ydpi;
-    get_window_dpi(window->handle, &new_xdpi, &new_ydpi);
+    float xscale, yscale;
+    get_window_content_scale(window->handle, &xscale, &yscale, &new_xdpi, &new_ydpi);
 
     if (fw == window->viewport_width && fh == window->viewport_height && w == window->window_width && h == window->window_height && xdpi == new_xdpi && ydpi == new_ydpi) {
         return; // no change, ignore
     }
     int min_width, min_height; min_size_for_os_window(window, &min_width, &min_height);
     window->viewport_resized_at = monotonic();
-    if (w <= 0 || h <= 0 || fw < min_width || fh < min_height || fw < w || fh < h) {
-        log_error("Invalid geometry ignored: framebuffer: %dx%d window: %dx%d\n", fw, fh, w, h);
+    if (w <= 0 || h <= 0 || fw < min_width || fh < min_height || (xscale >=1 && fw < w) || (yscale >= 1 && fh < h)) {
+        log_error("Invalid geometry ignored: framebuffer: %dx%d window: %dx%d scale: %f %f\n", fw, fh, w, h, xscale, yscale);
         if (!window->viewport_updated_at_least_once) {
             window->viewport_width = min_width; window->viewport_height = min_height;
             window->window_width = min_width; window->window_height = min_height;
@@ -360,7 +365,7 @@ dpi_change_callback(GLFWwindow *w, float x_scale UNUSED, float y_scale UNUSED) {
 static void
 refresh_callback(GLFWwindow *w) {
     if (!set_callback_window(w)) return;
-    global_state.callback_os_window->is_damaged = true;
+    if (!global_state.callback_os_window->redraw_count) global_state.callback_os_window->redraw_count++;
     global_state.callback_os_window = NULL;
     request_tick_callback();
 }
@@ -451,9 +456,9 @@ cursor_enter_callback(GLFWwindow *w, int entered) {
         global_state.callback_os_window->last_mouse_activity_at = now;
         global_state.callback_os_window->mouse_x = x * global_state.callback_os_window->viewport_x_ratio;
         global_state.callback_os_window->mouse_y = y * global_state.callback_os_window->viewport_y_ratio;
-        if (is_window_ready_for_callbacks()) enter_event();
+        if (is_window_ready_for_callbacks()) enter_event(mods_at_last_key_or_button_event);
         request_tick_callback();
-    } else debug_input("Mouse cursor left window: %llu", global_state.callback_os_window->id);
+    } else debug_input("Mouse cursor left window: %llu\n", global_state.callback_os_window->id);
     global_state.callback_os_window = NULL;
 }
 
@@ -513,15 +518,6 @@ static void
 window_focus_callback(GLFWwindow *w, int focused) {
     if (!set_callback_window(w)) return;
     debug_input("\x1b[35mon_focus_change\x1b[m: window id: 0x%llu focused: %d\n", global_state.callback_os_window->id, focused);
-    // There exist some numbnut Wayland compositors, like kwin, that send mouse
-    // press events before focus gained events. So only clear the active drag
-    // window if it is not the focused window. See https://github.com/kovidgoyal/kitty/issues/6095
-    if (
-            (!focused && global_state.callback_os_window->id == global_state.active_drag_in_window) ||
-            (focused && global_state.callback_os_window->id != global_state.active_drag_in_window)
-    ) {
-        global_state.active_drag_in_window = 0;
-    }
     global_state.callback_os_window->is_focused = focused ? true : false;
     if (focused) {
         show_mouse_cursor(w);
@@ -626,7 +622,6 @@ apple_url_open_callback(const char* url) {
     return true;
 }
 
-extern bool cocoa_render_line_of_text(const char *text, const color_type fg, const color_type bg, uint8_t *rgba_output, const size_t width, const size_t height);
 
 bool
 draw_window_title(OSWindow *window UNUSED, const char *text, color_type fg, color_type bg, uint8_t *output_buf, size_t width, size_t height) {
@@ -635,7 +630,6 @@ draw_window_title(OSWindow *window UNUSED, const char *text, color_type fg, colo
     return cocoa_render_line_of_text(buf, fg, bg, output_buf, width, height);
 }
 
-extern uint8_t* render_single_ascii_char_as_mask(const char ch, size_t *result_width, size_t *result_height);
 
 uint8_t*
 draw_single_ascii_char(const char ch, size_t *result_width, size_t *result_height) {
@@ -666,8 +660,7 @@ draw_text_callback(GLFWwindow *window, const char *text, uint32_t fg, uint32_t b
     if (!ensure_csd_title_render_ctx()) return false;
     double xdpi, ydpi;
     get_window_dpi(window, &xdpi, &ydpi);
-    unsigned px_sz = (unsigned)(global_state.callback_os_window->fonts_data->font_sz_in_pts * ydpi / 72.);
-    px_sz = MIN(px_sz, 3 * height / 4);
+    unsigned px_sz = 2 * height / 3;
     static char title[2048];
     if (!is_single_glyph) {
         snprintf(title, sizeof(title), " ❭ %s", text);
@@ -711,13 +704,11 @@ set_glfw_mouse_cursor(GLFWwindow *w, GLFWCursorShape shape) {
     if (cursors[shape].glfw) glfwSetCursor(w, cursors[shape].glfw);
 }
 
-void
-set_mouse_cursor(MouseShape type) {
-    if (global_state.callback_os_window) {
-        GLFWwindow *w = (GLFWwindow*)global_state.callback_os_window->handle;
-        switch(type) {
-            case INVALID_POINTER: break;
-            /* start enum to glfw (auto generated by gen-key-constants.py do not edit) */
+static void
+set_glfw_mouse_pointer_shape_in_window(GLFWwindow *w, MouseShape type) {
+    switch(type) {
+        case INVALID_POINTER: break;
+        /* start enum to glfw (auto generated by gen-key-constants.py do not edit) */
         case DEFAULT_POINTER: set_glfw_mouse_cursor(w, GLFW_DEFAULT_CURSOR); break;
         case TEXT_POINTER: set_glfw_mouse_cursor(w, GLFW_TEXT_CURSOR); break;
         case POINTER_POINTER: set_glfw_mouse_cursor(w, GLFW_POINTER_CURSOR); break;
@@ -749,7 +740,14 @@ set_mouse_cursor(MouseShape type) {
         case GRAB_POINTER: set_glfw_mouse_cursor(w, GLFW_GRAB_CURSOR); break;
         case GRABBING_POINTER: set_glfw_mouse_cursor(w, GLFW_GRABBING_CURSOR); break;
 /* end enum to glfw */
-        }
+    }
+}
+
+void
+set_mouse_cursor(MouseShape type) {
+    if (global_state.callback_os_window) {
+        GLFWwindow *w = (GLFWwindow*)global_state.callback_os_window->handle;
+        set_glfw_mouse_pointer_shape_in_window(w, type);
     }
 }
 
@@ -773,6 +771,45 @@ set_default_window_icon(PyObject UNUSED *self, PyObject *args) {
     }
     Py_RETURN_NONE;
 }
+
+static PyObject*
+set_os_window_icon(PyObject UNUSED *self, PyObject *args) {
+    size_t sz;
+    unsigned int width, height;
+    PyObject *what = NULL;
+    uint8_t *data;
+    unsigned long long id;
+    if(!PyArg_ParseTuple(args, "K|O", &id, &what)) return NULL;
+    OSWindow *os_window = os_window_for_id(id);
+    if (!os_window) { PyErr_Format(PyExc_KeyError, "No OS Window with id: %llu", id); return NULL; }
+    if (!what || what == Py_None) {
+        glfwSetWindowIcon(os_window->handle, 0, NULL);
+        Py_RETURN_NONE;
+    }
+    if (PyUnicode_Check(what)) {
+        const char *path = PyUnicode_AsUTF8(what);
+        if (png_path_to_bitmap(path, &data, &width, &height, &sz)) {
+            GLFWimage img = { .pixels = data, .width = width, .height = height };
+            glfwSetWindowIcon(os_window->handle, 1, &img);
+            free(data);
+        } else {
+            PyErr_Format(PyExc_ValueError, "%s is not a valid PNG image", path);
+            return NULL;
+        }
+        Py_RETURN_NONE;
+    }
+    RAII_PY_BUFFER(buf);
+    if(!PyArg_ParseTuple(args, "Ky*", &id, &buf)) return NULL;
+    if (png_from_data(buf.buf, buf.len, "<data>", &data, &width, &height, &sz)) {
+        GLFWimage img = { .pixels = data, .width = width, .height = height };
+        glfwSetWindowIcon(os_window->handle, 1, &img);
+    } else {
+        PyErr_Format(PyExc_ValueError, "The supplied data of %lu bytes is not a valid PNG image", (unsigned long)buf.len);
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
 
 
 void*
@@ -923,6 +960,7 @@ static GLFWwindow *apple_preserve_common_context = NULL;
 
 static int
 filter_option(int key UNUSED, int mods, unsigned int native_key UNUSED, unsigned long flags) {
+    mods &= ~(GLFW_MOD_NUM_LOCK | GLFW_MOD_CAPS_LOCK);
     if ((mods == GLFW_MOD_ALT) || (mods == (GLFW_MOD_ALT | GLFW_MOD_SHIFT))) {
         if (OPT(macos_option_as_alt) == 3) return 1;
         if (cocoa_alt_option_key_pressed(flags)) return 1;
@@ -1047,6 +1085,7 @@ edge_spacing(GLFWEdge which) {
         case GLFW_EDGE_BOTTOM: edge = "bottom"; break;
         case GLFW_EDGE_LEFT: edge = "left"; break;
         case GLFW_EDGE_RIGHT: edge = "right"; break;
+        case GLFW_EDGE_CENTER: case GLFW_EDGE_NONE: return 0;
     }
     if (!edge_spacing_func) {
         log_error("Attempt to call edge_spacing() without first setting edge_spacing_func");
@@ -1067,38 +1106,69 @@ calculate_layer_shell_window_size(
         if (!*height) *height = monitor_height;
         return;
     }
-    float xscale, yscale;
-    glfwGetWindowContentScale(window, &xscale, &yscale);
-    double xdpi, ydpi;
-    dpi_from_scale(xscale, yscale, &xdpi, &ydpi);
+    float xscale = (float)config->expected.xscale, yscale = (float)config->expected.yscale;
+    double xdpi = config->expected.xdpi, ydpi = config->expected.ydpi;
+    if (glfwWaylandIsWindowFullyCreated(window)) {
+        glfwGetWindowContentScale(window, &xscale, &yscale);
+        dpi_from_scale(xscale, yscale, &xdpi, &ydpi);
+    }
     OSWindow *os_window = os_window_for_glfw_window(window);
+    debug("Calculating layer shell window size at scale: %f\n", xscale);
     FONTS_DATA_HANDLE fonts_data = load_fonts_data(os_window ? os_window->fonts_data->font_sz_in_pts : OPT(font_size), xdpi, ydpi);
     if (config->edge == GLFW_EDGE_LEFT || config->edge == GLFW_EDGE_RIGHT) {
         if (!*height) *height = monitor_height;
         double spacing = edge_spacing(GLFW_EDGE_LEFT) + edge_spacing(GLFW_EDGE_RIGHT);
         spacing *= xdpi / 72.;
-        spacing += (fonts_data->cell_width * config->size_in_cells) / xscale;
+        spacing += (fonts_data->fcm.cell_width * config->x_size_in_cells) / xscale;
         *width = (uint32_t)(1. + spacing);
-    } else {
+    } else if (config->edge == GLFW_EDGE_TOP || config->edge == GLFW_EDGE_BOTTOM) {
         if (!*width) *width = monitor_width;
         double spacing = edge_spacing(GLFW_EDGE_TOP) + edge_spacing(GLFW_EDGE_BOTTOM);
         spacing *= ydpi / 72.;
-        spacing += (fonts_data->cell_height * config->size_in_cells) / yscale;
+        spacing += (fonts_data->fcm.cell_height * config->y_size_in_cells) / yscale;
         *height = (uint32_t)(1. + spacing);
+    } else if (config->edge == GLFW_EDGE_CENTER) {
+        if (!*width) *width = monitor_width;
+        if (!*height) *height = monitor_height;
+    } else {
+        double spacing_x = edge_spacing(GLFW_EDGE_LEFT) + edge_spacing(GLFW_EDGE_RIGHT);
+        spacing_x *= xdpi / 72.;
+        spacing_x += (fonts_data->fcm.cell_width * config->x_size_in_cells) / xscale;
+        double spacing_y = edge_spacing(GLFW_EDGE_TOP) + edge_spacing(GLFW_EDGE_BOTTOM);
+        spacing_y *= ydpi / 72.;
+        spacing_y += (fonts_data->fcm.cell_height * config->y_size_in_cells) / yscale;
+        *width = (uint32_t)(1. + spacing_x);
+        *height = (uint32_t)(1. + spacing_y);
     }
 }
 
-static GLFWLayerShellConfig
-translate_layer_shell_config(PyObject *p) {
-    GLFWLayerShellConfig ans = {.size_callback=calculate_layer_shell_window_size};
-#define A(attr, type_check, convert) RAII_PyObject(attr, PyObject_GetAttrString(p, #attr)); if (attr == NULL) return ans; if (!type_check(attr)) { PyErr_SetString(PyExc_TypeError, #attr " not of the correct type"); return ans; }; ans.attr = convert(attr);
-    A(output_name, PyUnicode_Check, PyUnicode_AsUTF8);
+static bool
+translate_layer_shell_config(PyObject *p, GLFWLayerShellConfig *ans) {
+    memset(ans, 0, sizeof(GLFWLayerShellConfig));
+    ans->size_callback = calculate_layer_shell_window_size;
+#define A(attr, type_check, convert) RAII_PyObject(attr, PyObject_GetAttrString(p, #attr)); if (attr == NULL) return false; if (!type_check(attr)) { PyErr_SetString(PyExc_TypeError, #attr " not of the correct type"); return false; }; ans->attr = convert(attr);
     A(type, PyLong_Check, PyLong_AsLong);
     A(edge, PyLong_Check, PyLong_AsLong);
     A(focus_policy, PyLong_Check, PyLong_AsLong);
-    A(size_in_cells, PyLong_Check, PyLong_AsLong);
+    A(x_size_in_cells, PyLong_Check, PyLong_AsLong);
+    A(y_size_in_cells, PyLong_Check, PyLong_AsLong);
+    A(requested_top_margin, PyLong_Check, PyLong_AsLong);
+    A(requested_left_margin, PyLong_Check, PyLong_AsLong);
+    A(requested_bottom_margin, PyLong_Check, PyLong_AsLong);
+    A(requested_right_margin, PyLong_Check, PyLong_AsLong);
+    A(requested_exclusive_zone, PyLong_Check, PyLong_AsLong);
+    A(override_exclusive_zone, PyBool_Check, PyLong_AsLong);
 #undef A
-    return ans;
+#define A(attr) { \
+    RAII_PyObject(attr, PyObject_GetAttrString(p, #attr)); if (attr == NULL) return false; \
+    if (!PyUnicode_Check(attr)) { PyErr_SetString(PyExc_TypeError, #attr " not a string"); return false; };\
+    Py_ssize_t sz; const char *t = PyUnicode_AsUTF8AndSize(attr, &sz); \
+    if (sz > (ssize_t)sizeof(ans->attr)-1) { PyErr_Format(PyExc_ValueError, "%s: %s is too long", #attr, t); return false; } \
+    memcpy(ans->attr, t, sz); }
+
+    A(output_name);
+    return true;
+#undef A
 }
 
 static PyObject*
@@ -1133,6 +1203,7 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
         glfwSetHasCurrentSelectionCallback(has_current_selection);
         glfwSetIMECursorPositionCallback(get_ime_cursor_position);
         glfwSetSystemColorThemeChangeCallback(on_system_color_scheme_change);
+        glfwSetClipboardLostCallback(on_clipboard_lost);
         // Request SRGB output buffer
         // Prevents kitty from starting on Wayland + NVIDIA, sigh: https://github.com/kovidgoyal/kitty/issues/7021
         // Remove after https://github.com/NVIDIA/egl-wayland/issues/85 is fixed.
@@ -1171,7 +1242,7 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
     // We use a temp window to avoid the need to set the window size after
     // creation, which causes a resize event and all the associated processing.
     // The temp window is used to get the DPI.
-    glfwWindowHint(GLFW_VISIBLE, false);
+    if (!global_state.is_wayland) glfwWindowHint(GLFW_VISIBLE, false);
     GLFWwindow *common_context = global_state.num_os_windows ? global_state.os_windows[0].handle : NULL;
     GLFWwindow *temp_window = NULL;
 #ifdef __APPLE__
@@ -1198,11 +1269,16 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
         get_window_content_scale(temp_window, &xscale, &yscale, &xdpi, &ydpi);
     }
     FONTS_DATA_HANDLE fonts_data = load_fonts_data(OPT(font_size), xdpi, ydpi);
-    PyObject *ret = PyObject_CallFunction(get_window_size, "IIddff", fonts_data->cell_width, fonts_data->cell_height, fonts_data->logical_dpi_x, fonts_data->logical_dpi_y, xscale, yscale);
+    PyObject *ret = PyObject_CallFunction(get_window_size, "IIddff", fonts_data->fcm.cell_width, fonts_data->fcm.cell_height, fonts_data->logical_dpi_x, fonts_data->logical_dpi_y, xscale, yscale);
     if (ret == NULL) return NULL;
     int width = PyLong_AsLong(PyTuple_GET_ITEM(ret, 0)), height = PyLong_AsLong(PyTuple_GET_ITEM(ret, 1));
     Py_CLEAR(ret);
-    if (is_layer_shell) glfwWaylandSetupLayerShellForNextWindow(translate_layer_shell_config(layer_shell_config));
+    if (is_layer_shell) {
+        GLFWLayerShellConfig lsc = {0};
+        if (!translate_layer_shell_config(layer_shell_config, &lsc)) return NULL;
+        lsc.expected.xdpi = xdpi; lsc.expected.ydpi = ydpi; lsc.expected.xscale = xscale; lsc.expected.yscale = yscale;
+        glfwWaylandSetupLayerShellForNextWindow(&lsc);
+    }
     GLFWwindow *glfw_window = glfwCreateWindow(width, height, title, NULL, temp_window ? temp_window : common_context);
     if (temp_window) { glfwDestroyWindow(temp_window); temp_window = NULL; }
     if (glfw_window == NULL) { PyErr_SetString(PyExc_ValueError, "Failed to create GLFWwindow"); return NULL; }
@@ -1225,14 +1301,16 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
     bool is_apple = true;
 #ifndef __APPLE__
     is_apple = false;
-    glfwShowWindow(glfw_window);
+    if (!global_state.is_wayland) glfwShowWindow(glfw_window);
 #endif
     if (global_state.is_wayland || is_apple) {
         float n_xscale, n_yscale;
         double n_xdpi, n_ydpi;
         get_window_content_scale(glfw_window, &n_xscale, &n_yscale, &n_xdpi, &n_ydpi);
-        if (n_xdpi != xdpi || n_ydpi != ydpi) {
+        if (n_xdpi != xdpi || n_ydpi != ydpi || is_layer_shell) {
             // this can happen if the window is moved by the OS to a different monitor when shown or with fractional scales on Wayland
+            // it can also happen with layer shell windows if the callback is
+            // called before the window is fully created
             xdpi = n_xdpi; ydpi = n_ydpi;
             fonts_data = load_fonts_data(OPT(font_size), xdpi, ydpi);
         }
@@ -1270,7 +1348,7 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
 #endif
     send_prerendered_sprites_for_window(w);
     if (logo.pixels && logo.width && logo.height) glfwSetWindowIcon(glfw_window, 1, &logo);
-    set_glfw_mouse_cursor(glfw_window, GLFW_TEXT_CURSOR);
+    set_glfw_mouse_pointer_shape_in_window(glfw_window, OPT(default_pointer_shape));
     update_os_window_viewport(w, false);
     glfwSetWindowPosCallback(glfw_window, window_pos_callback);
     // missing size callback
@@ -1315,7 +1393,7 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
     // macOS: Show the window after it is ready
     glfwShowWindow(glfw_window);
 #endif
-    w->is_damaged = true;
+    w->redraw_count = 1;
     debug("OS Window created\n");
     return PyLong_FromUnsignedLongLong(w->id);
 }
@@ -1324,7 +1402,7 @@ void
 os_window_update_size_increments(OSWindow *window) {
     if (OPT(resize_in_steps)) {
         if (window->handle && window->fonts_data) glfwSetWindowSizeIncrements(
-                window->handle, window->fonts_data->cell_width, window->fonts_data->cell_height);
+                window->handle, window->fonts_data->fcm.cell_width, window->fonts_data->fcm.cell_height);
     } else {
         if (window->handle) glfwSetWindowSizeIncrements(
                 window->handle, GLFW_DONT_CARE, GLFW_DONT_CARE);
@@ -1413,10 +1491,43 @@ error_callback(int error, const char* description) {
 
 
 #ifndef __APPLE__
+static PyObject *dbus_notification_callback = NULL;
+
+static PyObject*
+dbus_set_notification_callback(PyObject *self UNUSED, PyObject *callback) {
+    Py_CLEAR(dbus_notification_callback);
+    if (callback && callback != Py_None) {
+        dbus_notification_callback = callback; Py_INCREF(callback);
+        GLFWDBUSNotificationData d = {.timeout=-99999, .urgency=255};
+        if (!glfwDBusUserNotify) {
+            PyErr_SetString(PyExc_RuntimeError, "Failed to load glfwDBusUserNotify, did you call glfw_init?");
+            return NULL;
+        }
+        glfwDBusUserNotify(&d, NULL, NULL);
+    }
+    Py_RETURN_NONE;
+}
+
+#define send_dbus_notification_event_to_python(event_type, a, b) { \
+    if (dbus_notification_callback) { \
+        const char call_args_fmt[] = {'s', \
+            _Generic((a), unsigned long : 'k', unsigned long long : 'K'), _Generic((b), unsigned long : 'k', const char* : 's') }; \
+        RAII_PyObject(ret, PyObject_CallFunction(dbus_notification_callback, call_args_fmt, event_type, a, b)); \
+        if (!ret) PyErr_Print(); \
+    } \
+}
+
+
 static void
-dbus_user_notification_activated(uint32_t notification_id, const char* action) {
+dbus_user_notification_activated(uint32_t notification_id, int type, const char* action) {
     unsigned long nid = notification_id;
-    call_boss(dbus_notification_callback, "Oks", Py_True, nid, action);
+    const char *stype = "activated";
+    switch (type) {
+        case 0: stype = "closed"; break;
+        case 1: stype = "activation_token"; break;
+        case -1: stype = "capabilities"; break;
+    }
+    send_dbus_notification_event_to_python(stype, nid, action);
 }
 #endif
 
@@ -1451,8 +1562,9 @@ glfw_init(PyObject UNUSED *self, PyObject *args) {
         glfwDBusSetUserNotificationHandler(dbus_user_notification_activated);
     }
 #endif
-    PyObject *ans = glfwInit(monotonic_start_time) ? Py_True: Py_False;
-    if (ans == Py_True) {
+    bool supports_window_occlusion = false;
+    bool ok = glfwInit(monotonic_start_time, &supports_window_occlusion);
+    if (ok) {
 #ifdef __APPLE__
         glfwSetCocoaURLOpenCallback(apple_url_open_callback);
 #else
@@ -1461,8 +1573,7 @@ glfw_init(PyObject UNUSED *self, PyObject *args) {
         get_window_dpi(NULL, &global_state.default_dpi.x, &global_state.default_dpi.y);
         edge_spacing_func = edge_sf; Py_INCREF(edge_spacing_func);
     }
-    Py_INCREF(ans);
-    return ans;
+    return Py_BuildValue("OO", ok ? Py_True : Py_False, supports_window_occlusion ? Py_True : Py_False);
 }
 
 static PyObject*
@@ -1495,6 +1606,17 @@ glfw_get_physical_dpi(PYNOARG) {
     GLFWmonitor *m = glfwGetPrimaryMonitor();
     if (m == NULL) { PyErr_SetString(PyExc_ValueError, "Failed to get primary monitor"); return NULL; }
     return get_physical_dpi(m);
+}
+
+static PyObject*
+glfw_get_system_color_theme(PyObject UNUSED *self, PyObject *args) {
+    int query_if_unintialized = 1;
+    if (!PyArg_ParseTuple(args, "|p", &query_if_unintialized)) return NULL;
+    if (!glfwGetCurrentSystemColorTheme) {
+        PyErr_SetString(PyExc_RuntimeError, "must initialize GFLW before calling this function"); return NULL;
+    }
+    const char *which = appearance_name(glfwGetCurrentSystemColorTheme(query_if_unintialized));
+    return PyUnicode_FromString(which);
 }
 
 static PyObject*
@@ -2058,21 +2180,52 @@ request_frame_render(OSWindow *w) {
 void
 dbus_notification_created_callback(unsigned long long notification_id, uint32_t new_notification_id, void* data UNUSED) {
     unsigned long new_id = new_notification_id;
-    call_boss(dbus_notification_callback, "OKk", Py_False, notification_id, new_id);
+    send_dbus_notification_event_to_python("created", notification_id, new_id);
 }
 
 static PyObject*
-dbus_send_notification(PyObject *self UNUSED, PyObject *args) {
-    char *app_name, *icon, *summary, *body, *action_name;
-    int timeout = -1, urgency = 1;
-    if (!PyArg_ParseTuple(args, "sssss|ii", &app_name, &icon, &summary, &body, &action_name, &timeout, &urgency)) return NULL;
+dbus_send_notification(PyObject *self UNUSED, PyObject *args, PyObject *kw) {
+    int timeout = -1, urgency = 1; unsigned int replaces = 0;
+    GLFWDBUSNotificationData d = {0};
+    static const char* kwlist[] = {"app_name", "app_icon", "title", "body", "actions", "timeout", "urgency", "replaces", "category", "muted", NULL};
+    PyObject *actions = NULL;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "ssssO!|iiIsp", (char**)kwlist,
+        &d.app_name, &d.icon, &d.summary, &d.body, &PyDict_Type, &actions, &timeout, &urgency, &replaces, &d.category, &d.muted)) return NULL;
     if (!glfwDBusUserNotify) {
         PyErr_SetString(PyExc_RuntimeError, "Failed to load glfwDBusUserNotify, did you call glfw_init?");
         return NULL;
     }
-    unsigned long long notification_id = glfwDBusUserNotify(app_name, icon, summary, body, action_name, timeout, urgency, dbus_notification_created_callback, NULL);
+    d.timeout = timeout;
+    d.urgency = urgency & 3;
+    d.replaces = replaces;
+    RAII_ALLOC(const char*, aclist, calloc(2*PyDict_Size(actions), sizeof(d.actions[0])));
+    if (!aclist) { return PyErr_NoMemory(); }
+    PyObject *key, *value; Py_ssize_t pos = 0;
+    d.num_actions = 0;
+    while (PyDict_Next(actions, &pos, &key, &value)) {
+        if (!PyUnicode_Check(key) || !PyUnicode_Check(value)) { PyErr_SetString(PyExc_TypeError, "actions must be strings"); return NULL; }
+        if (PyUnicode_GET_LENGTH(key) == 0 || PyUnicode_GET_LENGTH(value) == 0) { PyErr_SetString(PyExc_TypeError, "actions must be non-empty strings"); return NULL; }
+        aclist[d.num_actions] = PyUnicode_AsUTF8(key); if (!aclist[d.num_actions++]) return NULL;
+        aclist[d.num_actions] = PyUnicode_AsUTF8(value); if (!aclist[d.num_actions++]) return NULL;
+    }
+    d.actions = aclist;
+    unsigned long long notification_id = glfwDBusUserNotify(&d, dbus_notification_created_callback, NULL);
     return PyLong_FromUnsignedLongLong(notification_id);
 }
+
+static PyObject*
+dbus_close_notification(PyObject *self UNUSED, PyObject *args) {
+    unsigned int id;
+    if (!PyArg_ParseTuple(args, "I", &id)) return NULL;
+    GLFWDBUSNotificationData d = {.timeout=-9999, .urgency=255};
+    if (!glfwDBusUserNotify) {
+        PyErr_SetString(PyExc_RuntimeError, "Failed to load glfwDBusUserNotify, did you call glfw_init?");
+        return NULL;
+    }
+    if (glfwDBusUserNotify(&d, NULL, &id)) Py_RETURN_TRUE;
+    Py_RETURN_FALSE;
+}
+
 
 #endif
 
@@ -2221,6 +2374,7 @@ static PyMethodDef module_methods[] = {
     METHODB(pointer_name_to_css_name, METH_O),
     {"create_os_window", (PyCFunction)(void (*) (void))(create_os_window), METH_VARARGS | METH_KEYWORDS, NULL},
     METHODB(set_default_window_icon, METH_VARARGS),
+    METHODB(set_os_window_icon, METH_VARARGS),
     METHODB(set_clipboard_data_types, METH_VARARGS),
     METHODB(get_clipboard_mime, METH_VARARGS),
     METHODB(toggle_secure_input, METH_NOARGS),
@@ -2237,7 +2391,9 @@ static PyMethodDef module_methods[] = {
     METHODB(make_x11_window_a_dock_window, METH_VARARGS),
     METHODB(strip_csi, METH_O),
 #ifndef __APPLE__
-    METHODB(dbus_send_notification, METH_VARARGS),
+    METHODB(dbus_close_notification, METH_VARARGS),
+    METHODB(dbus_set_notification_callback, METH_O),
+    {"dbus_send_notification", (PyCFunction)(void (*) (void))(dbus_send_notification), METH_KEYWORDS | METH_VARARGS, NULL},
 #else
     {"cocoa_recreate_global_menu", (PyCFunction)py_recreate_global_menu, METH_NOARGS, ""},
     {"cocoa_clear_global_shortcuts", (PyCFunction)py_clear_global_shortcuts, METH_NOARGS, ""},
@@ -2251,6 +2407,7 @@ static PyMethodDef module_methods[] = {
     {"glfw_terminate", (PyCFunction)glfw_terminate, METH_NOARGS, ""},
     {"glfw_get_physical_dpi", (PyCFunction)glfw_get_physical_dpi, METH_NOARGS, ""},
     {"glfw_get_key_name", (PyCFunction)glfw_get_key_name, METH_VARARGS, ""},
+    {"glfw_get_system_color_theme", (PyCFunction)glfw_get_system_color_theme, METH_VARARGS, ""},
     {"glfw_primary_monitor_size", (PyCFunction)primary_monitor_size, METH_NOARGS, ""},
     {"glfw_primary_monitor_content_scale", (PyCFunction)primary_monitor_content_scale, METH_NOARGS, ""},
     {NULL, NULL, 0, NULL}        /* Sentinel */
@@ -2261,6 +2418,7 @@ void cleanup_glfw(void) {
     logo.pixels = NULL;
     Py_CLEAR(edge_spacing_func);
 #ifndef __APPLE__
+    Py_CLEAR(dbus_notification_callback);
     release_freetype_render_context(csd_title_render_ctx);
 #endif
 }
@@ -2277,9 +2435,9 @@ init_glfw(PyObject *m) {
     ADDC(GLFW_REPEAT);
     ADDC(true); ADDC(false);
     ADDC(GLFW_PRIMARY_SELECTION); ADDC(GLFW_CLIPBOARD);
-    ADDC(GLFW_LAYER_SHELL_NONE); ADDC(GLFW_LAYER_SHELL_PANEL); ADDC(GLFW_LAYER_SHELL_BACKGROUND);
+    ADDC(GLFW_LAYER_SHELL_NONE); ADDC(GLFW_LAYER_SHELL_PANEL); ADDC(GLFW_LAYER_SHELL_BACKGROUND); ADDC(GLFW_LAYER_SHELL_TOP); ADDC(GLFW_LAYER_SHELL_OVERLAY);
     ADDC(GLFW_FOCUS_NOT_ALLOWED); ADDC(GLFW_FOCUS_EXCLUSIVE); ADDC(GLFW_FOCUS_ON_DEMAND);
-    ADDC(GLFW_EDGE_TOP); ADDC(GLFW_EDGE_BOTTOM); ADDC(GLFW_EDGE_LEFT); ADDC(GLFW_EDGE_RIGHT);
+    ADDC(GLFW_EDGE_TOP); ADDC(GLFW_EDGE_BOTTOM); ADDC(GLFW_EDGE_LEFT); ADDC(GLFW_EDGE_RIGHT); ADDC(GLFW_EDGE_CENTER); ADDC(GLFW_EDGE_NONE);
     ADDC(GLFW_COLOR_SCHEME_NO_PREFERENCE); ADDC(GLFW_COLOR_SCHEME_DARK); ADDC(GLFW_COLOR_SCHEME_LIGHT);
 
     /* start glfw functional keys (auto generated by gen-key-constants.py do not edit) */

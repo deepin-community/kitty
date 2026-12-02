@@ -7,10 +7,14 @@
 
 #define EXTRA_INIT { \
     PyModule_AddIntMacro(module, SCROLL_LINE); PyModule_AddIntMacro(module, SCROLL_PAGE); PyModule_AddIntMacro(module, SCROLL_FULL); \
+    PyModule_AddIntMacro(module, EXTEND_CELL); PyModule_AddIntMacro(module, EXTEND_WORD); PyModule_AddIntMacro(module, EXTEND_LINE); \
+    PyModule_AddIntMacro(module, SCALE_BITS); PyModule_AddIntMacro(module, WIDTH_BITS); PyModule_AddIntMacro(module, SUBSCALE_BITS); \
     if (PyModule_AddFunctions(module, module_methods) != 0) return false; \
 }
 
+#include "data-types.h"
 #include "control-codes.h"
+#include "screen.h"
 #include "state.h"
 #include "iqsort.h"
 #include "fonts.h"
@@ -24,11 +28,12 @@
 #include <fcntl.h>
 #include "unicode-data.h"
 #include "modes.h"
-#include "wcwidth-std.h"
+#include "char-props.h"
 #include "wcswidth.h"
 #include <stdalign.h>
 #include "keys.h"
 #include "vt-parser.h"
+#include "resize.h"
 
 static const ScreenModes empty_modes = {0, .mDECAWM=true, .mDECTCEM=true, .mDECARM=true};
 
@@ -42,6 +47,10 @@ clear_selection(Selections *selections) {
     selections->extend_mode = EXTEND_CELL;
     selections->count = 0;
 }
+
+static void
+clear_all_selections(Screen *self) { clear_selection(&self->selections); clear_selection(&self->url_ranges); }
+
 
 static void
 init_tabstops(bool *tabstops, index_type count) {
@@ -107,6 +116,7 @@ new_screen_object(PyTypeObject *type, PyObject *args, PyObject UNUSED *kwds) {
         }
         self->vt_parser = alloc_vt_parser(window_id);
         if (self->vt_parser == NULL) { Py_CLEAR(self); return PyErr_NoMemory(); }
+        self->text_cache = tc_alloc(); if (!self->text_cache) { Py_CLEAR(self); return PyErr_NoMemory(); }
         self->reload_all_gpu_data = true;
         self->cell_size.width = cell_width; self->cell_size.height = cell_height;
         self->columns = columns; self->lines = lines;
@@ -125,9 +135,9 @@ new_screen_object(PyTypeObject *type, PyObject *args, PyObject UNUSED *kwds) {
         self->test_child = test_child; Py_INCREF(test_child);
         self->cursor = alloc_cursor();
         self->color_profile = alloc_color_profile();
-        self->main_linebuf = alloc_linebuf(lines, columns); self->alt_linebuf = alloc_linebuf(lines, columns);
+        self->main_linebuf = alloc_linebuf(lines, columns, self->text_cache); self->alt_linebuf = alloc_linebuf(lines, columns, self->text_cache);
         self->linebuf = self->main_linebuf;
-        self->historybuf = alloc_historybuf(MAX(scrollback, lines), columns, OPT(scrollback_pager_history_size));
+        self->historybuf = alloc_historybuf(MAX(scrollback, lines), columns, OPT(scrollback_pager_history_size), self->text_cache);
         self->main_grman = grman_alloc(false);
         self->alt_grman = grman_alloc(false);
         self->active_hyperlink_id = 0;
@@ -135,14 +145,16 @@ new_screen_object(PyTypeObject *type, PyObject *args, PyObject UNUSED *kwds) {
         self->grman = self->main_grman;
         self->disable_ligatures = OPT(disable_ligatures);
         self->main_tabstops = PyMem_Calloc(2 * self->columns, sizeof(bool));
+        self->lc = alloc_list_of_chars();
         if (
             self->cursor == NULL || self->main_linebuf == NULL || self->alt_linebuf == NULL ||
             self->main_tabstops == NULL || self->historybuf == NULL || self->main_grman == NULL ||
-            self->alt_grman == NULL || self->color_profile == NULL
+            self->alt_grman == NULL || self->color_profile == NULL || self->lc == NULL
         ) {
             Py_CLEAR(self); return NULL;
         }
-        self->main_grman->window_id = self->window_id; self->alt_grman->window_id = self->window_id;
+        grman_set_window_id(self->main_grman, self->window_id);
+        grman_set_window_id(self->alt_grman, self->window_id);
         self->alt_tabstops = self->main_tabstops + self->columns;
         self->tabstops = self->main_tabstops;
         init_tabstops(self->main_tabstops, self->columns);
@@ -180,13 +192,12 @@ screen_reset(Screen *self) {
     linebuf_clear(self->linebuf, BLANK_CHAR);
     historybuf_clear(self->historybuf);
     clear_hyperlink_pool(self->hyperlink_pool);
-    grman_clear(self->grman, false, self->cell_size);
+    grman_clear(self->main_grman, false, self->cell_size);  // dont delete images in scrollback
+    grman_clear(self->alt_grman, true, self->cell_size);
     self->modes = empty_modes;
     self->saved_modes = empty_modes;
     self->active_hyperlink_id = 0;
-#define R(name) self->color_profile->overridden.name.val = 0
-    R(default_fg); R(default_bg); R(cursor_color); R(highlight_fg); R(highlight_bg);
-#undef R
+    zero_at_ptr(&self->color_profile->overridden);
     reset_vt_parser(self->vt_parser);
     zero_at_ptr(&self->charset);
     self->margin_top = 0; self->margin_bottom = self->lines - 1;
@@ -195,8 +206,7 @@ screen_reset(Screen *self) {
     init_tabstops(self->alt_tabstops, self->columns);
     cursor_reset(self->cursor);
     self->is_dirty = true;
-    clear_selection(&self->selections);
-    clear_selection(&self->url_ranges);
+    clear_all_selections(self);
     screen_cursor_position(self, 1, 1);
     set_dynamic_color(self, 110, NULL);
     set_dynamic_color(self, 111, NULL);
@@ -213,16 +223,6 @@ screen_dirty_sprite_positions(Screen *self) {
     for (index_type i = 0; i < self->historybuf->count; i++) historybuf_mark_line_dirty(self->historybuf, i);
 }
 
-static HistoryBuf*
-realloc_hb(HistoryBuf *old, unsigned int lines, unsigned int columns, ANSIBuf *as_ansi_buf) {
-    HistoryBuf *ans = alloc_historybuf(lines, columns, 0);
-    if (ans == NULL) { PyErr_NoMemory(); return NULL; }
-    ans->pagerhist = old->pagerhist; old->pagerhist = NULL;
-    historybuf_rewrap(old, ans, as_ansi_buf);
-    return ans;
-}
-
-
 typedef struct CursorTrack {
     index_type num_content_lines;
     bool is_beyond_content;
@@ -231,14 +231,37 @@ typedef struct CursorTrack {
     struct { index_type x, y; } temp;
 } CursorTrack;
 
-static LineBuf*
-realloc_lb(LineBuf *old, unsigned int lines, unsigned int columns, index_type *nclb, index_type *ncla, HistoryBuf *hb, CursorTrack *a, CursorTrack *b, ANSIBuf *as_ansi_buf) {
-    LineBuf *ans = alloc_linebuf(lines, columns);
-    if (ans == NULL) { PyErr_NoMemory(); return NULL; }
-    a->temp.x = a->before.x; a->temp.y = a->before.y;
-    b->temp.x = b->before.x; b->temp.y = b->before.y;
-    linebuf_rewrap(old, ans, nclb, ncla, hb, &a->temp.x, &a->temp.y, &b->temp.x, &b->temp.y, as_ansi_buf);
-    return ans;
+static bool
+rewrap(Screen *screen, unsigned int lines, unsigned int columns, index_type *nclb, index_type *ncla, CursorTrack *cursor, CursorTrack *main_saved_cursor, CursorTrack *alt_saved_cursor, bool main_is_active) {
+    TrackCursor cursors[3];
+    cursors[2].is_sentinel = true;
+    cursors[0] = (TrackCursor){.x=main_saved_cursor->before.x, .y=main_saved_cursor->before.y};
+    if (main_is_active) cursors[1] = (TrackCursor){.x=cursor->before.x, .y=cursor->before.y};
+    else cursors[1].is_sentinel = true;
+    ResizeResult mr = resize_screen_buffers(screen->main_linebuf, screen->historybuf, lines, columns, &screen->as_ansi_buf, cursors);
+    if (!mr.ok) { PyErr_NoMemory(); return false; }
+    main_saved_cursor->temp.x = cursors[0].dest_x; main_saved_cursor->temp.y = cursors[0].dest_y;
+    if (main_is_active) { cursor->temp.x = cursors[1].dest_x; cursor->temp.y = cursors[1].dest_y; }
+
+    cursors[0] = (TrackCursor){.x=alt_saved_cursor->before.x, .y=alt_saved_cursor->before.y};
+    if (!main_is_active) cursors[1] = (TrackCursor){.x=cursor->before.x, .y=cursor->before.y};
+    else cursors[1].is_sentinel = true;
+    ResizeResult ar = resize_screen_buffers(screen->alt_linebuf, NULL, lines, columns, &screen->as_ansi_buf, cursors);
+    if (!ar.ok) {
+        Py_DecRef((PyObject*)mr.lb); Py_DecRef((PyObject*)mr.hb);
+        PyErr_NoMemory(); return false;
+    }
+    alt_saved_cursor->temp.x = cursors[0].dest_x; alt_saved_cursor->temp.y = cursors[0].dest_y;
+    if (!main_is_active) { cursor->temp.x = cursors[1].dest_x; cursor->temp.y = cursors[1].dest_y; }
+    Py_CLEAR(screen->main_linebuf); Py_CLEAR(screen->alt_linebuf); Py_CLEAR(screen->historybuf);
+    screen->main_linebuf = mr.lb; screen->historybuf = mr.hb; screen->alt_linebuf = ar.lb;
+    screen->linebuf = main_is_active ? screen->main_linebuf : screen->alt_linebuf;
+    if (main_is_active) {
+        *nclb = mr.num_content_lines_before; *ncla = mr.num_content_lines_after;
+    } else {
+        *nclb = ar.num_content_lines_before; *ncla = ar.num_content_lines_after;
+    }
+    return true;
 }
 
 static bool
@@ -296,7 +319,99 @@ index_selection(const Screen *self, Selections *selections, bool up) {
     } \
     INDEX_GRAPHICS(1) \
     self->is_dirty = true; \
-    index_selection(self, &self->selections, false);
+    index_selection(self, &self->selections, false); \
+    clear_selection(&self->url_ranges);
+
+
+static void
+nuke_in_line(CPUCell *cp, GPUCell *gp, index_type start, index_type x_limit, char_type ch) {
+    for (index_type x = start; x < x_limit; x++) {
+        cell_set_char(cp + x, ch); cp[x].is_multicell = false;
+        clear_sprite_position(gp[x]);
+    }
+}
+
+static void
+nuke_multicell_char_at(Screen *self, index_type x_, index_type y_, bool replace_with_spaces) {
+    CPUCell *cp; GPUCell *gp;
+    linebuf_init_cells(self->linebuf, y_, &cp, &gp);
+    index_type num_lines_above = cp[x_].y;
+    index_type y_max_limit = MIN(self->lines, y_ + cp[x_].scale - num_lines_above);
+    while (cp[x_].x && x_ > 0) x_--;
+    index_type x_limit = MIN(self->columns, x_ + mcd_x_limit(&cp[x_]));
+    char_type ch = replace_with_spaces ? ' ' : 0;
+    for (index_type y = y_; y < y_max_limit; y++) {
+        linebuf_init_cells(self->linebuf, y, &cp, &gp);
+        nuke_in_line(cp, gp, x_, x_limit, ch); linebuf_mark_line_dirty(self->linebuf, y);
+    }
+    int y_min_limit = -1;
+    if (self->linebuf == self->main_linebuf) y_min_limit = -(self->historybuf->count + 1);
+    for (int y = (int)y_ - 1; y > y_min_limit && num_lines_above; y--, num_lines_above--) {
+        Line *line = range_line_(self, y); cp = line->cpu_cells; gp = line->gpu_cells;
+        nuke_in_line(cp, gp, x_, x_limit, ch);
+        if (y > -1) linebuf_mark_line_dirty(self->linebuf, y);
+        else historybuf_mark_line_dirty(self->historybuf, -(y + 1));
+    }
+    self->is_dirty = true;
+}
+
+static void
+nuke_multiline_char_intersecting_with(Screen *self, index_type x_start, index_type x_limit, index_type y_start, index_type y_limit, bool replace_with_spaces) {
+    for (index_type y = y_start; y < y_limit; y++) {
+        CPUCell *cp; GPUCell *gp;
+        linebuf_init_cells(self->linebuf, y, &cp, &gp);
+        for (index_type x = x_start; x < x_limit; x++) {
+            if (cp[x].is_multicell && cp[x].scale > 1) nuke_multicell_char_at(self, x, y, replace_with_spaces);
+        }
+    }
+}
+
+static void
+nuke_multicell_char_intersecting_with(Screen *self, index_type x_start, index_type x_limit, index_type y_start, index_type y_limit, bool replace_with_spaces) {
+    for (index_type y = y_start; y < y_limit; y++) {
+        CPUCell *cp; GPUCell *gp;
+        linebuf_init_cells(self->linebuf, y, &cp, &gp);
+        for (index_type x = x_start; x < x_limit; x++) {
+            if (cp[x].is_multicell) nuke_multicell_char_at(self, x, y, replace_with_spaces);
+        }
+    }
+}
+
+
+static void
+nuke_split_multicell_char_at_left_boundary(Screen *self, index_type x, index_type y, bool replace_with_spaces) {
+    CPUCell *cp = linebuf_cpu_cells_for_line(self->linebuf, y);
+    if (cp[x].is_multicell && cp[x].x) {
+        nuke_multicell_char_at(self, x, y, replace_with_spaces);  // remove split multicell char at left edge
+    }
+}
+
+static void
+nuke_split_multicell_char_at_right_boundary(Screen *self, index_type x, index_type y, bool replace_with_spaces) {
+    CPUCell *cp = linebuf_cpu_cells_for_line(self->linebuf, y);
+    CPUCell *c = cp + x;
+    if (c->is_multicell) {
+        unsigned max_x = mcd_x_limit(c) - 1;
+        if (c->x < max_x) {
+            nuke_multicell_char_at(self, x, y, replace_with_spaces);
+        }
+    }
+}
+
+static void
+nuke_incomplete_single_line_multicell_chars_in_range(
+    Screen *self, index_type start, index_type limit, index_type y, bool replace_with_spaces
+) {
+    CPUCell *cpu_cells; GPUCell *gpu_cells;
+    linebuf_init_cells(self->linebuf, y, &cpu_cells, &gpu_cells);
+    for (index_type x = start; x < limit; x++) {
+        if (cpu_cells[x].is_multicell) {
+            index_type mcd_x_limit = x + cpu_cells[x].width - cpu_cells[x].x;
+            if (cpu_cells[x].x || mcd_x_limit > limit) nuke_in_line(cpu_cells, gpu_cells, x, MIN(mcd_x_limit, limit), replace_with_spaces ? ' ': 0);
+            x = mcd_x_limit;
+        }
+    }
+}
 
 
 static index_type
@@ -327,6 +442,12 @@ found:
     // can easily be seen for instance in zsh when a right side prompt is used
     // so when resizing, simply blank all lines after the current
     // prompt and trust the shell to redraw them.
+    LineBuf *orig = self->linebuf; self->linebuf = self->main_linebuf;
+    // technically only need to nuke partial multichar cells but since we dont
+    // know what the shell will do in terms of clearing, best to be safe and
+    // nuke all
+    nuke_multiline_char_intersecting_with(self, 0, self->columns, y, self->main_linebuf->ynum, true);
+    self->linebuf = orig;
     for (; y < (int)self->main_linebuf->ynum; y++) {
         linebuf_init_line(self->main_linebuf, y);
         linebuf_copy_line_to(prompt_copy, self->main_linebuf->line, num_of_prompt_lines++);
@@ -335,11 +456,39 @@ found:
             linebuf_init_line(self->main_linebuf, y);
             // this is needed because screen_resize() checks to see if the cursor is beyond the content,
             // so insert some fake content
-            self->main_linebuf->line->cpu_cells[0].ch = ' ';
+            cell_set_char(self->main_linebuf->line->cpu_cells, ' ');
             if (y < (int)self->cursor->y) (*num_of_prompt_lines_above_cursor)++;
         }
     }
     return num_of_prompt_lines;
+}
+
+static bool
+linebuf_is_line_continued(LineBuf *linebuf, index_type y) {
+    return y ? linebuf_line_ends_with_continuation(linebuf, y - 1) : false;
+}
+
+static bool
+preserve_blank_output_start_line(Cursor *cursor, LineBuf *linebuf) {
+    if (cursor->x == 0 && cursor->y < linebuf->ynum && !linebuf_is_line_continued(linebuf, cursor->y)) {
+        linebuf_init_line(linebuf, cursor->y);
+        if (!cell_has_text(linebuf->line->cpu_cells)) {
+            // we have a blank output start line, we need it to be preserved by
+            // reflow, so insert a dummy char
+            cell_set_char(linebuf->line->cpu_cells + cursor->x++, '<');
+            return true;
+        }
+    }
+    return false;
+}
+
+static void
+remove_blank_output_line_reservation_marker(Cursor *cursor, LineBuf *linebuf) {
+    if (cursor->y < linebuf->ynum) {
+        linebuf_init_line(linebuf, cursor->y);
+        cell_set_char(linebuf->line->cpu_cells, 0);
+        cursor->x = 0;
+    }
 }
 
 static bool
@@ -349,15 +498,13 @@ screen_resize(Screen *self, unsigned int lines, unsigned int columns) {
 
     bool is_main = self->linebuf == self->main_linebuf;
     index_type num_content_lines_before, num_content_lines_after;
-    bool dummy_output_inserted = false;
-    if (is_main && self->cursor->x == 0 && self->cursor->y < self->lines && self->linebuf->line_attrs[self->cursor->y].prompt_kind == OUTPUT_START) {
-        linebuf_init_line(self->linebuf, self->cursor->y);
-        if (!self->linebuf->line->cpu_cells[0].ch) {
-            // we have a blank output start line, we need it to be preserved by
-            // reflow, so insert a dummy char
-            self->linebuf->line->cpu_cells[self->cursor->x++].ch = '<';
-            dummy_output_inserted = true;
-        }
+    bool main_has_blank_line = false, alt_has_blank_line = false;
+    if (is_main) {
+        main_has_blank_line = preserve_blank_output_start_line(self->cursor, self->linebuf);
+        if (self->alt_savepoint.is_valid) alt_has_blank_line = preserve_blank_output_start_line(&self->alt_savepoint.cursor, self->alt_linebuf);
+    } else {
+        if (self->main_savepoint.is_valid) main_has_blank_line = preserve_blank_output_start_line(&self->main_savepoint.cursor, self->main_linebuf);
+        alt_has_blank_line = preserve_blank_output_start_line(self->cursor, self->linebuf);
     }
     unsigned int lines_after_cursor_before_resize = self->lines - self->cursor->y;
     CursorTrack cursor = {.before = {self->cursor->x, self->cursor->y}};
@@ -372,35 +519,22 @@ screen_resize(Screen *self, unsigned int lines, unsigned int columns) {
     if (!init_overlay_line(self, columns, true)) return false;
 
     // Resize main linebuf
-    HistoryBuf *nh = realloc_hb(self->historybuf, self->historybuf->ynum, columns, &self->as_ansi_buf);
-    if (nh == NULL) return false;
-    Py_CLEAR(self->historybuf); self->historybuf = nh;
     RAII_PyObject(prompt_copy, NULL);
     index_type num_of_prompt_lines = 0, num_of_prompt_lines_above_cursor = 0;
     if (is_main) {
-        prompt_copy = (PyObject*)alloc_linebuf(self->lines, self->columns);
+        prompt_copy = (PyObject*)alloc_linebuf(self->lines, self->columns, self->text_cache);
         num_of_prompt_lines = prevent_current_prompt_from_rewrapping(self, (LineBuf*)prompt_copy, &num_of_prompt_lines_above_cursor);
     }
-    LineBuf *n = realloc_lb(self->main_linebuf, lines, columns, &num_content_lines_before, &num_content_lines_after, self->historybuf, &cursor, &main_saved_cursor, &self->as_ansi_buf);
-    if (n == NULL) return false;
-    Py_CLEAR(self->main_linebuf); self->main_linebuf = n;
-    if (is_main) setup_cursor(cursor);
+    if (!rewrap(self, lines, columns, &num_content_lines_before, &num_content_lines_after, &cursor, &main_saved_cursor, &alt_saved_cursor, is_main)) return false;
+    setup_cursor(cursor);
     /* printf("old_cursor: (%u, %u) new_cursor: (%u, %u) beyond_content: %d\n", self->cursor->x, self->cursor->y, cursor.after.x, cursor.after.y, cursor.is_beyond_content); */
     setup_cursor(main_saved_cursor);
     grman_remove_all_cell_images(self->main_grman);
     grman_resize(self->main_grman, self->lines, lines, self->columns, columns, num_content_lines_before, num_content_lines_after);
-
-    // Resize alt linebuf
-    n = realloc_lb(self->alt_linebuf, lines, columns, &num_content_lines_before, &num_content_lines_after, NULL, &cursor, &alt_saved_cursor, &self->as_ansi_buf);
-    if (n == NULL) return false;
-    Py_CLEAR(self->alt_linebuf); self->alt_linebuf = n;
-    if (!is_main) setup_cursor(cursor);
     setup_cursor(alt_saved_cursor);
     grman_remove_all_cell_images(self->alt_grman);
     grman_resize(self->alt_grman, self->lines, lines, self->columns, columns, num_content_lines_before, num_content_lines_after);
 #undef setup_cursor
-
-    self->linebuf = is_main ? self->main_linebuf : self->alt_linebuf;
     /* printf("\nold_size: (%u, %u) new_size: (%u, %u)\n", self->columns, self->lines, columns, lines); */
     self->lines = lines; self->columns = columns;
     self->margin_top = 0; self->margin_bottom = self->lines - 1;
@@ -413,8 +547,7 @@ screen_resize(Screen *self, unsigned int lines, unsigned int columns) {
     init_tabstops(self->main_tabstops, self->columns);
     init_tabstops(self->alt_tabstops, self->columns);
     self->is_dirty = true;
-    clear_selection(&self->selections);
-    clear_selection(&self->url_ranges);
+    clear_all_selections(self);
     self->last_visited_prompt.is_set = false;
 #define S(c, w) c->x = MIN(w.after.x, self->columns - 1); c->y = MIN(w.after.y, self->lines - 1);
     S(self->cursor, cursor);
@@ -436,14 +569,11 @@ screen_resize(Screen *self, unsigned int lines, unsigned int columns) {
             sp->cursor.y = MIN(sp->cursor.y + 1, self->lines - 1);
         }
     }
-    if (dummy_output_inserted && self->cursor->y < self->lines) {
-        linebuf_init_line(self->linebuf, self->cursor->y);
-        self->linebuf->line->cpu_cells[0].ch = 0;
-        self->cursor->x = 0;
-    }
+    if (main_has_blank_line) remove_blank_output_line_reservation_marker(is_main ? self->cursor : &self->main_savepoint.cursor, self->main_linebuf);
+    if (alt_has_blank_line) remove_blank_output_line_reservation_marker(is_main ? &self->alt_savepoint.cursor : self->cursor, self->alt_linebuf);
     if (num_of_prompt_lines) {
         // Copy the old prompt lines without any reflow this prevents
-        // flickering of prompt during resize. THe flicker is caused by the
+        // flickering of prompt during resize. The flicker is caused by the
         // prompt being first cleared by kitty then sometime later redrawn by
         // the shell.
         LineBuf *src = (LineBuf*)prompt_copy;
@@ -483,6 +613,7 @@ static void
 dealloc(Screen* self) {
     pthread_mutex_destroy(&self->write_buf_lock);
     free_vt_parser(self->vt_parser); self->vt_parser = NULL;
+    self->text_cache = tc_decref(self->text_cache);
     Py_CLEAR(self->main_grman);
     Py_CLEAR(self->alt_grman);
     Py_CLEAR(self->last_reported_cwd);
@@ -510,6 +641,7 @@ dealloc(Screen* self) {
     free_hyperlink_pool(self->hyperlink_pool);
     free(self->as_ansi_buf.buf);
     free(self->last_rendered_window_char.canvas);
+    if (self->lc) { cleanup_list_of_chars(self->lc); free(self->lc); self->lc = NULL; }
     Py_TYPE(self)->tp_free((PyObject*)self);
 } // }}}
 
@@ -560,39 +692,143 @@ selection_intersects_screen_lines(const Selections *selections, int a, int b) {
 
 
 static void
+clear_intersecting_selections(Screen *self, index_type y) {
+    if (selection_has_screen_line(&self->selections, y)) clear_selection(&self->selections);
+    if (selection_has_screen_line(&self->url_ranges, y)) clear_selection(&self->url_ranges);
+}
+
+static void
 init_text_loop_line(Screen *self, text_loop_state *s) {
-    if (self->modes.mIRM) {
-        linebuf_init_line(self->linebuf, self->cursor->y);
-        s->cp = self->linebuf->line->cpu_cells; s->gp = self->linebuf->line->gpu_cells;
-    } else linebuf_init_cells(self->linebuf, self->cursor->y, &s->cp, &s->gp);
-    if (selection_has_screen_line(&self->selections, self->cursor->y)) clear_selection(&self->selections);
+    linebuf_init_cells(self->linebuf, self->cursor->y, &s->cp, &s->gp);
+    clear_intersecting_selections(self, self->cursor->y);
     linebuf_mark_line_dirty(self->linebuf, self->cursor->y);
     s->image_placeholder_marked = false;
 }
 
+static void
+zero_cells(text_loop_state *s, CPUCell *c, GPUCell *g) { *c = s->cc; *g = s->g; }
+
+typedef Line*(linefunc_t)(Screen*, int);
 
 static void
-move_widened_char(Screen *self, text_loop_state *s, CPUCell* cpu_cell, GPUCell *gpu_cell, index_type xpos, index_type ypos) {
-    self->cursor->x = xpos; self->cursor->y = ypos;
-    CPUCell src_cpu = *cpu_cell, *dest_cpu;
-    GPUCell src_gpu = *gpu_cell, *dest_gpu;
-    memcpy(cpu_cell, &s->cc, sizeof(s->cc));
-    memcpy(gpu_cell, &s->g, sizeof(s->g));
+init_line_(Screen *self, index_type y, Line *line) {
+    linebuf_init_line_at(self->linebuf, y, line);
+}
 
-    if (self->modes.mDECAWM) {  // overflow goes onto next line
-        continue_to_next_line(self);
-        init_text_loop_line(self, s);
-        dest_cpu = s->cp; dest_gpu = s->gp;
-        self->cursor->x = MIN(2u, self->columns);
-    } else {
-        dest_cpu = cpu_cell - 1;
-        dest_gpu = gpu_cell - 1;
-        self->cursor->x = self->columns;
+
+static Line*
+init_line(Screen *self, index_type y) {
+    init_line_(self, y, self->linebuf->line);
+    return self->linebuf->line;
+}
+
+static void
+visual_line(Screen *self, int y_, Line *line) {
+    index_type y = MAX(0, y_);
+    if (self->scrolled_by) {
+        if (y < self->scrolled_by) {
+            historybuf_init_line(self->historybuf, self->scrolled_by - 1 - y, line);
+            return;
+        }
+        y -= self->scrolled_by;
     }
-    *dest_cpu = src_cpu; *dest_gpu = src_gpu;
-    memcpy(dest_cpu + 1 , &s->cc, sizeof(s->cc));
-    memcpy(dest_gpu + 1, &s->g, sizeof(s->g));
-    dest_gpu[1].attrs.width = 0;
+    init_line_(self, y, line);
+}
+
+static Line*
+visual_line_(Screen *self, int y_) {
+    index_type y = MAX(0, y_);
+    if (self->scrolled_by) {
+        if (y < self->scrolled_by) {
+            historybuf_init_line(self->historybuf, self->scrolled_by - 1 - y, self->historybuf->line);
+            return self->historybuf->line;
+        }
+        y -= self->scrolled_by;
+    }
+    return init_line(self, y);
+}
+
+static bool
+visual_line_is_continued(Screen *self, int y_) {
+    index_type y = MAX(0, y_);
+    if (self->scrolled_by) {
+        if (y < self->scrolled_by) return historybuf_is_line_continued(self->historybuf, self->scrolled_by - 1 - y);
+        y -= self->scrolled_by;
+    }
+    if (y) return linebuf_is_line_continued(self->linebuf, y);
+    return self->linebuf == self->main_linebuf ? history_buf_endswith_wrap(self->historybuf) : false;
+}
+
+static Line*
+range_line_(Screen *self, int y) {
+    if (y < 0) {
+        historybuf_init_line(self->historybuf, -(y + 1), self->historybuf->line);
+        return self->historybuf->line;
+    }
+    return init_line(self, y);
+}
+
+static void
+range_line(Screen *self, int y, Line *line) {
+    if (y < 0) historybuf_init_line(self->historybuf, -(y + 1), line);
+    else init_line_(self, y, line);
+}
+
+static Line*
+checked_range_line(Screen *self, int y) {
+    if (-(int)self->historybuf->count <= y && y < (int)self->lines) return range_line_(self, y);
+    return NULL;
+}
+
+static bool
+range_line_is_continued(Screen *self, int y) {
+    if (!(-(int)self->historybuf->count <= y && y < (int)self->lines)) return false;
+    if (y < 0) return historybuf_is_line_continued(self->historybuf, -(y + 1));
+    if (y) return linebuf_is_line_continued(self->linebuf, y);
+    return self->linebuf == self->main_linebuf ? history_buf_endswith_wrap(self->historybuf) : false;
+}
+
+static void
+insert_characters(Screen *self, index_type at, index_type num, index_type y, bool replace_with_spaces) {
+    // insert num chars at x=at setting them to the value of the num chars at [at, at + num)
+    // multiline chars at x >= at are deleted and multicell chars split at x=at
+    // and x=at + num - 1 are deleted
+    nuke_multiline_char_intersecting_with(self, at, self->columns, y, y + 1, replace_with_spaces);
+    nuke_split_multicell_char_at_left_boundary(self, at, y, replace_with_spaces);
+    CPUCell *cp; GPUCell *gp;
+    linebuf_init_cells(self->linebuf, y, &cp, &gp);
+    // right shift
+    for(index_type i = self->columns - 1; i >= at + num; i--) {
+        cp[i] = cp[i - num]; gp[i] = gp[i - num];
+    }
+    nuke_incomplete_single_line_multicell_chars_in_range(self, at, at + num, y, replace_with_spaces);
+    nuke_split_multicell_char_at_right_boundary(self, self->columns - 1, y, replace_with_spaces);
+}
+
+static bool
+halve_multicell_width(Screen *self, index_type x_, index_type y_) {
+    CPUCell *cp; GPUCell *gp;
+    linebuf_init_cells(self->linebuf, y_, &cp, &gp);
+    int y_min_limit = -1;
+    if (self->linebuf == self->main_linebuf) y_min_limit = -(self->historybuf->count + 1);
+    int expected_y_min_limit = ((int)y_) - cp[x_].scale;
+    if (expected_y_min_limit < y_min_limit) return false;
+    y_min_limit = expected_y_min_limit;
+    unsigned new_width = cp[x_].width / 2;
+    while (cp[x_].x && x_ > 0) x_--;
+    index_type x_limit = MIN(self->columns, x_ + mcd_x_limit(&cp[x_]));
+    index_type half_x_limit = x_limit / 2;
+    int y_max_limit = MIN(self->lines, y_ + cp[x_].scale);
+    for (int y = y_min_limit + 1; y < y_max_limit; y++) {
+        Line *line = range_line_(self, y); cp = line->cpu_cells; gp = line->gpu_cells;
+        for (index_type x = 0; x < half_x_limit; x++) cp[x].width = new_width;
+        for (index_type x = half_x_limit; x < x_limit; x++) {
+            cp[x] = (CPUCell){0}; clear_sprite_position(gp[x]);
+        }
+        if (y > -1) linebuf_mark_line_dirty(self->linebuf, y);
+    }
+    self->is_dirty = true;
+    return true;
 }
 
 void
@@ -606,33 +842,34 @@ set_active_hyperlink(Screen *self, char *id, char *url) {
     }
 }
 
-hyperlink_id_type
-remap_hyperlink_ids(Screen *self, hyperlink_id_type *map) {
-#define PROCESS_CELL(cell) { hid = (cell).hyperlink_id; if (hid) { if (!map[hid]) map[hid] = ++num; (cell).hyperlink_id = map[hid]; }}
-    hyperlink_id_type num = 0, hid;
-    if (self->historybuf->count) {
-        for (index_type y = self->historybuf->count; y-- > 0;) {
-            CPUCell *cells = historybuf_cpu_cells(self->historybuf, y);
-            for (index_type x = 0; x < self->historybuf->xnum; x++) {
-                PROCESS_CELL(cells[x]);
-            }
-        }
-    }
-    LineBuf *second = self->linebuf, *first = second == self->main_linebuf ? self->alt_linebuf : self->main_linebuf;
-    for (index_type i = 0; i < self->lines * self->columns; i++) {
-        PROCESS_CELL(first->cpu_cell_buf[i]);
-    }
-    for (index_type i = 0; i < self->lines * self->columns; i++) {
-        PROCESS_CELL(second->cpu_cell_buf[i]);
-    }
-    return num;
-#undef PROCESS_CELL
-}
-
-
 static bool is_flag_pair(char_type a, char_type b) {
     return is_flag_codepoint(a) && is_flag_codepoint(b);
 }
+
+static bool
+add_combining_char(Screen *self, char_type ch, index_type x, index_type y) {
+    CPUCell *cpu_cells = linebuf_cpu_cells_for_line(self->linebuf, y);
+    CPUCell *cell = cpu_cells + x;
+    if (!cell_has_text(cell) || (cell->is_multicell && cell->y)) return false; // don't allow adding combining chars to a null cell
+    text_in_cell(cell, self->text_cache, self->lc);
+    if (self->lc->count >= MAX_NUM_CODEPOINTS_PER_CELL) return false; // don't allow too many combining chars to prevent DoS attacks
+    ensure_space_for_chars(self->lc, self->lc->count + 1);
+    self->lc->chars[self->lc->count++] = ch;
+    cell->ch_or_idx = tc_get_or_insert_chars(self->text_cache, self->lc);
+    cell->ch_is_idx = true;
+    if (cell->is_multicell) {
+        char_type ch_and_idx = cell->ch_and_idx;
+        while (cell->x && x) cell = cpu_cells + --x;
+        index_type x_limit = MIN(x + mcd_x_limit(cell), self->columns);
+        for (index_type v = y; v < y + cell->scale; v++) {
+            cpu_cells = linebuf_cpu_cells_for_line(self->linebuf, v);
+            for (index_type h = x; h < x_limit; h++) cpu_cells[h].ch_and_idx = ch_and_idx;
+            linebuf_mark_line_dirty(self->linebuf, v);
+        }
+    }
+    return true;
+}
+
 
 static bool
 draw_second_flag_codepoint(Screen *self, char_type ch) {
@@ -645,18 +882,64 @@ draw_second_flag_codepoint(Screen *self, char_type ch) {
         xpos = self->columns - 2;
     } else return false;
 
-    CPUCell *cp; GPUCell *gp;
-    linebuf_init_cells(self->linebuf, ypos, &cp, &gp);
+    CPUCell *cp = linebuf_cpu_cells_for_line(self->linebuf, ypos);
     CPUCell *cell = cp + xpos;
-    if (!is_flag_pair(cell->ch, ch) || cell->cc_idx[0]) return false;
-    line_add_combining_char(cp, gp, ch, xpos);
+    text_in_cell(cell, self->text_cache, self->lc);
+    if (self->lc->count != 1 || !is_flag_pair(self->lc->chars[0], ch)) return false;
+    add_combining_char(self, ch, xpos, ypos);
     return true;
 }
 
+static bool
+has_multiline_cells_in_span(const CPUCell *cells, const index_type start, const index_type count) {
+    for (index_type x = start; x < start + count; x++) if (cells[x].y) return true;
+    return false;
+}
+
+static bool
+move_cursor_past_multicell(Screen *self, index_type required_width) {
+    if (required_width > self->columns) return false;
+    index_type orig_x = self->cursor->x, orig_y = self->cursor->y;
+    while(true) {
+        CPUCell *cp = linebuf_cpu_cells_for_line(self->linebuf, self->cursor->y);
+        while (self->cursor->x + required_width <= self->columns) {
+            if (!has_multiline_cells_in_span(cp, self->cursor->x, required_width)) {
+                if (cp[self->cursor->x].is_multicell) nuke_multicell_char_at(self, self->cursor->x, self->cursor->y, cp[self->cursor->x].x != 0);
+                return true;
+            }
+            self->cursor->x++;
+        }
+        if (self->modes.mDECAWM || has_multiline_cells_in_span(cp, self->columns - required_width, required_width)) {
+            continue_to_next_line(self);
+        } else {
+            self->cursor->x = self->columns - required_width;
+            if (cp[self->cursor->x].is_multicell) nuke_multicell_char_at(self, self->cursor->x, self->cursor->y, cp[self->cursor->x].x != 0);
+            return true;
+        }
+    }
+    self->cursor->x = orig_x; self->cursor->y = orig_y;
+    return false;
+}
+
 static void
-zero_cells(text_loop_state *s, CPUCell *c, GPUCell *g) {
-    memcpy(c, &s->cc, sizeof(s->cc));
-    memcpy(g, &s->g, sizeof(s->g));
+move_widened_char_past_multiline_chars(Screen *self, CPUCell* cpu_cell, GPUCell *gpu_cell, index_type xpos, index_type ypos) {
+    self->cursor->x = xpos; self->cursor->y = ypos;
+    if (move_cursor_past_multicell(self, 2)) {
+        CPUCell *cp; GPUCell *gp;
+        clear_sprite_position(*gpu_cell);
+        linebuf_init_cells(self->linebuf, self->cursor->y, &cp, &gp);
+        cp[self->cursor->x] = *cpu_cell; gp[self->cursor->x] = *gpu_cell;
+        self->cursor->x++;
+        cp[self->cursor->x] = *cpu_cell; gp[self->cursor->x] = *gpu_cell;
+        cp[self->cursor->x].x = 1;
+        self->cursor->x++;
+    }
+    *cpu_cell = (CPUCell){0}; *gpu_cell = (GPUCell){0};
+}
+
+static bool
+is_emoji_presentation_base(char_type ch) {
+    return char_props_for(ch).is_emoji_presentation_base == 1;
 }
 
 static void
@@ -672,31 +955,39 @@ draw_combining_char(Screen *self, text_loop_state *s, char_type ch) {
         xpos = self->columns - 1;
         has_prev_char = true;
     }
-    if (has_prev_char) {
-        CPUCell *cp; GPUCell *gp;
-        linebuf_init_cells(self->linebuf, ypos, &cp, &gp);
-        line_add_combining_char(cp, gp, ch, xpos);
-        if (ch == 0xfe0f) {  // emoji presentation variation marker makes default text presentation emoji (narrow emoji) into wide emoji
-            CPUCell *cpu_cell = cp + xpos;
-            GPUCell *gpu_cell = gp + xpos;
-            if (gpu_cell->attrs.width != 2 && cpu_cell->cc_idx[0] == VS16 && is_emoji_presentation_base(cpu_cell->ch)) {
-                gpu_cell->attrs.width = 2;
-                if (xpos + 1 < self->columns) {
-                    zero_cells(s, cp + xpos + 1, gp + xpos + 1);
-                    gp[xpos + 1].attrs.width = 0;
-                    self->cursor->x++;
-                } else move_widened_char(self, s, cpu_cell, gpu_cell, xpos, ypos);
-            }
-        } else if (ch == 0xfe0e) {
-            CPUCell *cpu_cell = cp + xpos;
-            GPUCell *gpu_cell = gp + xpos;
-            if (gpu_cell->attrs.width == 0 && cpu_cell->ch == 0 && xpos > 0) {
-                cpu_cell--; gpu_cell--;
-            }
-            if (gpu_cell->attrs.width == 2 && cpu_cell->cc_idx[0] == VS15 && is_emoji_presentation_base(cpu_cell->ch)) {
-                gpu_cell->attrs.width = 1;
-                self->cursor->x--;
-            }
+    if (!has_prev_char) return;
+    CPUCell *cp; GPUCell *gp;
+    linebuf_init_cells(self->linebuf, ypos, &cp, &gp);
+    while (xpos && cp[xpos].is_multicell && cp[xpos].x) xpos--;
+    if (!add_combining_char(self, ch, xpos, ypos) || self->lc->count < 2) return;
+    unsigned base_pos = self->lc->count -  2;
+    if (ch == VS16) {  // emoji presentation variation marker makes default text presentation emoji (narrow emoji) into wide emoji
+        CPUCell *cpu_cell = cp + xpos;
+        GPUCell *gpu_cell = gp + xpos;
+        if (self->lc->chars[base_pos + 1] == VS16 && !cpu_cell->is_multicell && is_emoji_presentation_base(self->lc->chars[base_pos])) {
+            cpu_cell->is_multicell = true;
+            cpu_cell->width = 2;
+            cpu_cell->natural_width = true;
+            if (!cpu_cell->scale) cpu_cell->scale = 1;
+            if (xpos + 1 < self->columns) {
+                CPUCell *second = cp + xpos + 1;
+                if (second->is_multicell) {
+                    if (second->y) {
+                        move_widened_char_past_multiline_chars(self, cpu_cell, gpu_cell, xpos, ypos);
+                        return;
+                    }
+                    nuke_multicell_char_at(self, xpos + 1, ypos, false);
+                }
+                zero_cells(s, second, gp + xpos + 1);
+                self->cursor->x++;
+                *second = *cpu_cell; second->x = 1;
+            } else move_widened_char_past_multiline_chars(self, cpu_cell, gpu_cell, xpos, ypos);
+        }
+    } else if (ch == VS15) {
+        const CPUCell *cpu_cell = cp + xpos;
+        if (self->lc->chars[base_pos + 1] == VS15 && cpu_cell->is_multicell && cpu_cell->width == 2 && is_emoji_presentation_base(self->lc->chars[base_pos])) {
+            index_type deltax = (cpu_cell->scale * cpu_cell->width) / 2;
+            if (halve_multicell_width(self, xpos, ypos)) self->cursor->x -= deltax;
         }
     }
 }
@@ -713,16 +1004,9 @@ screen_on_input(Screen *self) {
     }
 }
 
-static bool
-cursor_on_wide_char_trailer(Screen *self, text_loop_state *s) {
-    return self->cursor->x > 0 && s->gp[self->cursor->x - 1].attrs.width == 2;
-}
-
 static void
-move_cursor_off_wide_char_trailer(Screen *self, text_loop_state *s) {
-    zero_cells(s, s->cp + self->cursor->x - 1, s->gp + self->cursor->x - 1);
-    s->cp[self->cursor->x-1].ch = ' ';
-    zero_cells(s, s->cp + self->cursor->x, s->gp + self->cursor->x);
+replace_multicell_char_under_cursor_with_spaces(Screen *self) {
+    nuke_multicell_char_at(self, self->cursor->x, self->cursor->y, true);
 }
 
 static void
@@ -760,50 +1044,64 @@ map_char(Screen *self, const uint32_t ch) {
 }
 
 static void
+draw_control_char(Screen *self, text_loop_state *s, uint32_t ch) {
+    switch (ch) {
+        case BEL:
+            screen_bell(self); break;
+        case BS:
+            screen_backspace(self); break;
+        case HT:
+            if (UNLIKELY(self->cursor->x >= self->columns)) {
+                if (self->modes.mDECAWM) {
+                    // xterm discards the TAB in this case so match its behavior
+                    continue_to_next_line(self);
+                    init_text_loop_line(self, s);
+                } else if (self->columns > 0){
+                    self->cursor->x = self->columns - 1;
+                    if (s->cp[self->cursor->x].is_multicell) {
+                        if (s->cp[self->cursor->x].y) move_cursor_past_multicell(self, 1);
+                        else replace_multicell_char_under_cursor_with_spaces(self);
+                    }
+                    screen_tab(self);
+                }
+            } else screen_tab(self);
+            break;
+        case SI:
+            screen_change_charset(self, 0); break;
+        case SO:
+            screen_change_charset(self, 1); break;
+        case LF:
+        case VT:
+        case FF:
+            screen_linefeed(self); init_text_loop_line(self, s); break;
+        case CR:
+            screen_carriage_return(self); break;
+        default:
+            break;
+    }
+}
+
+static void
 draw_text_loop(Screen *self, const uint32_t *chars, size_t num_chars, text_loop_state *s) {
     init_text_loop_line(self, s);
-    const uint32_t first_char = map_char(self, chars[0]);
-    if (cursor_on_wide_char_trailer(self, s) && ' ' <= first_char && first_char != DEL && !is_combining_char(first_char)) move_cursor_off_wide_char_trailer(self, s);
     for (size_t i = 0; i < num_chars; i++) {
         uint32_t ch = map_char(self, chars[i]);
         if (ch < ' ') {
-            switch (ch) {
-                case BEL:
-                    screen_bell(self); break;
-                case BS:
-                    screen_backspace(self); break;
-                case HT:
-                    if (UNLIKELY(self->cursor->x >= self->columns)) {
-                        if (self->modes.mDECAWM) {
-                            // xterm discards the TAB in this case so match its behavior
-                            continue_to_next_line(self);
-                            init_text_loop_line(self, s);
-                        } else if (self->columns > 0){
-                            self->cursor->x = self->columns - 1;
-                            if (cursor_on_wide_char_trailer(self, s)) move_cursor_off_wide_char_trailer(self, s);
-                            screen_tab(self);
-                        }
-                    } else screen_tab(self);
-                    break;
-                case SI:
-                    screen_change_charset(self, 0); break;
-                case SO:
-                    screen_change_charset(self, 1); break;
-                case LF:
-                case VT:
-                case FF:
-                    screen_linefeed(self); init_text_loop_line(self, s); break;
-                case CR:
-                    screen_carriage_return(self); break;
-                default:
-                    break;
-            }
+            draw_control_char(self, s, ch);
             continue;
         }
+        if (self->cursor->x < self->columns && s->cp[self->cursor->x].is_multicell && !char_props_for(ch).is_combining_char) {
+            if (s->cp[self->cursor->x].y) {
+                move_cursor_past_multicell(self, 1);
+                init_text_loop_line(self, s);
+            } else nuke_multicell_char_at(self, self->cursor->x, self->cursor->y, s->cp[self->cursor->x].x != 0);
+        }
+
         int char_width = 1;
         if (ch > DEL) {  // not printable ASCII
-            if (is_ignored_char(ch)) continue;
-            if (UNLIKELY(is_combining_char(ch))) {
+            CharProps cp = char_props_for(ch);
+            if (cp.is_invalid) continue;
+            if (UNLIKELY(cp.is_combining_char)) {
                 if (UNLIKELY(is_flag_codepoint(ch))) {
                     if (draw_second_flag_codepoint(self, ch)) continue;
                 } else {
@@ -811,7 +1109,7 @@ draw_text_loop(Screen *self, const uint32_t *chars, size_t num_chars, text_loop_
                     continue;
                 }
             }
-            char_width = wcwidth_std(ch);
+            char_width = wcwidth_std(cp);
             if (UNLIKELY(char_width < 1)) {
                 if (char_width == 0) continue;
                 char_width = 1;
@@ -822,43 +1120,59 @@ draw_text_loop(Screen *self, const uint32_t *chars, size_t num_chars, text_loop_
             if (self->modes.mDECAWM) {
                 continue_to_next_line(self);
                 init_text_loop_line(self, s);
-            } else {
-                self->cursor->x = self->columns - char_width;
-                if (cursor_on_wide_char_trailer(self, s)) move_cursor_off_wide_char_trailer(self, s);
+            } else self->cursor->x = self->columns - char_width;
+            CPUCell *c = &s->cp[self->cursor->x];
+            if (c->is_multicell) {
+                if (c->y) { move_cursor_past_multicell(self, char_width); init_text_loop_line(self, s); }
+                nuke_multicell_char_at(self, self->cursor->x, self->cursor->y, c->x > 0);
             }
         }
-        if (self->modes.mIRM) line_right_shift(self->linebuf->line, self->cursor->x, char_width);
+        if (self->modes.mIRM) insert_characters(self, self->cursor->x, char_width, self->cursor->y, true);
         if (UNLIKELY(!s->image_placeholder_marked && ch == IMAGE_PLACEHOLDER_CHAR)) {
             linebuf_set_line_has_image_placeholders(self->linebuf, self->cursor->y, true);
             s->image_placeholder_marked = true;
         }
-        zero_cells(s, s->cp + self->cursor->x, s->gp + self->cursor->x);
-        s->cp[self->cursor->x].ch = ch;
-        self->cursor->x++;
+        CPUCell *fc = s->cp + self->cursor->x;
         if (char_width == 2) {
-            s->gp[self->cursor->x-1].attrs.width = 2;
-            zero_cells(s, s->cp + self->cursor->x, s->gp + self->cursor->x);
-            s->gp[self->cursor->x].attrs.width = 0;
-            self->cursor->x++;
+            CPUCell *second = fc + 1;
+            if (second->is_multicell) {
+                if (second->y) {
+                    self->cursor->x++;
+                    move_cursor_past_multicell(self, 2);
+                    fc = s->cp + self->cursor->x; second = fc + 1;
+                } else nuke_multicell_char_at(self, self->cursor->x + 1, self->cursor->y, true);
+            }
+            zero_cells(s, fc, s->gp + self->cursor->x);
+            *fc = (CPUCell){.ch_or_idx=ch, .is_multicell=true, .width=2, .scale=1, .natural_width=true};
+            *second = *fc; second->x = 1;
+            s->gp[self->cursor->x + 1] = s->gp[self->cursor->x];
+            self->cursor->x += 2;
+        } else {
+            zero_cells(s, fc, s->gp + self->cursor->x);
+            cell_set_char(fc, ch); self->cursor->x++;
+            fc->is_multicell = false;
         }
     }
 #undef init_line
 }
 
+#define PREPARE_FOR_DRAW_TEXT \
+    const bool force_underline = OPT(underline_hyperlinks) == UNDERLINE_ALWAYS && self->active_hyperlink_id != 0; \
+    CellAttrs attrs = cursor_to_attrs(self->cursor); \
+    if (force_underline) attrs.decoration = OPT(url_style); \
+    text_loop_state s={ \
+        .cc=(CPUCell){.hyperlink_id=self->active_hyperlink_id}, \
+        .g=(GPUCell){ \
+            .attrs=attrs, \
+            .fg=self->cursor->fg & COL_MASK, .bg=self->cursor->bg & COL_MASK, \
+            .decoration_fg=force_underline ? ((OPT(url_color) & COL_MASK) << 8) | 2 : self->cursor->decoration_fg & COL_MASK, \
+        } \
+    };
+
 static void
 draw_text(Screen *self, const uint32_t *chars, size_t num_chars) {
+    PREPARE_FOR_DRAW_TEXT;
     self->is_dirty = true;
-    const bool force_underline = OPT(underline_hyperlinks) == UNDERLINE_ALWAYS && self->active_hyperlink_id != 0;
-    CellAttrs attrs = cursor_to_attrs(self->cursor, 1);
-    if (force_underline) attrs.decoration = OPT(url_style);
-    text_loop_state s={
-        .cc=(CPUCell){.hyperlink_id=self->active_hyperlink_id},
-        .g=(GPUCell){
-            .attrs=attrs,
-            .fg=self->cursor->fg & COL_MASK, .bg=self->cursor->bg & COL_MASK,
-            .decoration_fg=force_underline ? ((OPT(url_color) & COL_MASK) << 8) | 2 : self->cursor->decoration_fg & COL_MASK,
-        }
-    };
     draw_text_loop(self, chars, num_chars, &s);
 }
 
@@ -880,6 +1194,121 @@ screen_align(Screen *self) {
     self->margin_top = 0; self->margin_bottom = self->lines - 1;
     screen_cursor_position(self, 1, 1);
     linebuf_clear(self->linebuf, 'E');
+}
+
+static size_t
+decode_utf8_safe_string(const uint8_t *src, size_t sz, uint32_t *dest) {
+    // dest must be an array of size at least sz
+    uint32_t codep = 0;
+    UTF8State state = 0, prev = UTF8_ACCEPT;
+    size_t i = 0, d = 0;
+    for (; i < sz; i++) {
+        switch(decode_utf8(&state, &codep, src[i])) {
+            case UTF8_ACCEPT:
+                // Ignore C0 and C1 chars
+                if (codep >= ' ' && !(DEL <= codep && codep <= 159)) dest[d++] = codep;
+                break;
+            case UTF8_REJECT:
+                state = UTF8_ACCEPT;
+                if (prev != UTF8_ACCEPT && i > 0) i--;
+                break;
+        }
+        prev = state;
+    }
+    return d;
+}
+
+static void
+handle_fixed_width_multicell_command(Screen *self, CPUCell mcd, ListOfChars *lc) {
+    index_type width = mcd.width * mcd.scale;
+    index_type height = mcd.scale;
+    index_type max_height = self->margin_bottom - self->margin_top + 1;
+    if (width > self->columns || height > max_height) return;
+    lc->count = MIN(lc->count, MAX_NUM_CODEPOINTS_PER_CELL);
+    PREPARE_FOR_DRAW_TEXT;
+    mcd.hyperlink_id = s.cc.hyperlink_id;
+    cell_set_chars(&mcd, self->text_cache, lc);
+    move_cursor_past_multicell(self, width);
+    if (height > 1) {
+        index_type available_height = self->margin_bottom - self->cursor->y + 1;
+        if (height > available_height) {
+            index_type extra_lines = height - available_height;
+            screen_scroll(self, extra_lines);
+            self->cursor->y -= extra_lines;
+        }
+    }
+    if (self->modes.mIRM) {
+        for (index_type y = self->cursor->y; y < self->cursor->y + height; y++) {
+            if (self->modes.mIRM) insert_characters(self, self->cursor->x, width, y, true);
+        }
+    }
+    for (index_type y = self->cursor->y; y < self->cursor->y + height; y++) {
+        linebuf_init_cells(self->linebuf, y, &s.cp, &s.gp);
+        linebuf_mark_line_dirty(self->linebuf, y);
+        mcd.x = 0; mcd.y = y - self->cursor->y;
+        for (index_type x = self->cursor->x; x < self->cursor->x + width; x++, mcd.x++) {
+            if (s.cp[x].is_multicell) nuke_multicell_char_at(self, x, y, s.cp[x].x + s.cp[x].y > 0);
+            s.cp[x] = mcd; s.gp[x] = s.g;
+        }
+    }
+    self->cursor->x += width;
+    self->is_dirty = true;
+}
+
+static void
+handle_variable_width_multicell_command(Screen *self, CPUCell mcd, ListOfChars *lc) {
+    ensure_space_for_chars(lc, lc->count + 1); lc->chars[lc->count] = 0;
+    mcd.width = wcswidth_string(lc->chars);
+    if (!mcd.width) { lc->count = 0; return; }
+    handle_fixed_width_multicell_command(self, mcd, lc);
+    lc->count = 0;
+}
+
+void
+screen_handle_multicell_command(Screen *self, const MultiCellCommand *cmd, const uint8_t *payload) {
+    screen_on_input(self);
+    if (!cmd->payload_sz) return;
+    ensure_space_for_chars(self->lc, cmd->payload_sz + 1);
+    self->lc->count = decode_utf8_safe_string(payload, cmd->payload_sz, self->lc->chars);
+    if (!self->lc->count) return;
+#define M(x) ( (1u << x) - 1u)
+    CPUCell mcd = {
+        .width=MIN(cmd->width, M(WIDTH_BITS)), .scale=MAX(1u, MIN(cmd->scale, M(SCALE_BITS))),
+        .subscale_n=MIN(cmd->subscale_n, M(SUBSCALE_BITS)), .subscale_d=MIN(cmd->subscale_d, M(SUBSCALE_BITS)),
+        .valign=MIN(cmd->vertical_align, M(VALIGN_BITS)), .halign=MIN(cmd->horizontal_align, M(HALIGN_BITS)),
+        .is_multicell=true
+    };
+#undef M
+    if (mcd.width) handle_fixed_width_multicell_command(self, mcd, self->lc);
+    else {
+        RAII_ListOfChars(lc);
+        mcd.natural_width = true;
+        for (unsigned i = 0; i < self->lc->count; i++) {
+            char_type ch = self->lc->chars[i];
+            CharProps cp = char_props_for(ch);
+            if (cp.is_invalid) continue;
+            if (cp.is_combining_char) {
+                if (is_flag_codepoint(ch)) {
+                    if (lc.count == 1) {
+                        if (is_flag_pair(lc.chars[0], ch)) {
+                            lc.chars[lc.count++] = ch; handle_variable_width_multicell_command(self, mcd, &lc);
+                        } else {
+                            handle_variable_width_multicell_command(self, mcd, &lc); lc.chars[lc.count++] = ch;
+                        }
+                    } else {
+                        handle_variable_width_multicell_command(self, mcd, &lc); lc.chars[lc.count++] = ch;
+                    }
+                } else {
+                    if (!lc.count) continue;
+                    lc.chars[lc.count++] = ch;
+                }
+            } else {
+                if (lc.count) handle_variable_width_multicell_command(self, mcd, &lc);
+                lc.chars[lc.count++] = ch;
+            }
+        }
+        if (lc.count) handle_variable_width_multicell_command(self, mcd, &lc);
+    }
 }
 
 // }}}
@@ -1089,8 +1518,8 @@ screen_toggle_screen_buffer(Screen *self, bool save_cursor, bool clear_alt_scree
     }
     screen_history_scroll(self, SCROLL_FULL, false);
     self->is_dirty = true;
-    self->grman->layers_dirty = true;
-    clear_selection(&self->selections);
+    grman_mark_layers_dirty(self->grman);
+    clear_all_selections(self);
     global_state.check_for_active_animated_images = true;
 }
 
@@ -1114,6 +1543,7 @@ set_mode_from_const(Screen *self, unsigned int mode, bool val) {
         SIMPLE_MODE(DECARM)
         SIMPLE_MODE(BRACKETED_PASTE)
         SIMPLE_MODE(FOCUS_TRACKING)
+        SIMPLE_MODE(COLOR_PREFERENCE_NOTIFICATION)
         SIMPLE_MODE(HANDLE_TERMIOS_SIGNALS)
         MOUSE_MODE(MOUSE_BUTTON_TRACKING, mouse_tracking_mode, BUTTON_MODE)
         MOUSE_MODE(MOUSE_MOTION_TRACKING, mouse_tracking_mode, MOTION_MODE)
@@ -1176,6 +1606,10 @@ set_mode_from_const(Screen *self, unsigned int mode, bool val) {
                 log_error("Pending mode change to already current mode (%d) requested. Either pending mode expired or there is an application bug.", val);
             }
             break;
+        case INBAND_RESIZE_NOTIFICATION:
+            self->modes.mINBAND_RESIZE_NOTIFICATION = val;
+            if (val) CALLBACK("notify_child_of_resize", NULL);
+            break;
         default:
             private = mode >= 1 << 5;
             if (private) mode >>= 5;
@@ -1198,6 +1632,16 @@ screen_decsace(Screen *self, unsigned int val) {
 void
 screen_reset_mode(Screen *self, unsigned int mode) {
     set_mode_from_const(self, mode, false);
+}
+
+void
+screen_modify_other_keys(Screen *self, unsigned int val) {
+    // Only report an error about modifyOtherKeys if the kitty keyboard
+    // protocol is not in effect and the application is trying to turn it on. There are some applications that try to enable both.
+    debug_input("modifyOtherKeys: %u\n", val);
+    if (!screen_current_key_encoding_flags(self) && val) {
+        log_error("The application is trying to use xterm's modifyOtherKeys. This is superseded by the kitty keyboard protocol https://sw.kovidgoyal.net/kitty/keyboard-protocol. The application should be updated to use that.");
+    }
 }
 
 uint8_t
@@ -1415,15 +1859,6 @@ change_pointer_shape(Screen *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
-static unsigned long
-screen_current_char_width(Screen *self) {
-    unsigned long ans = 1;
-    if (self->cursor->x < self->columns - 1 && self->cursor->y < self->lines) {
-        ans = linebuf_char_width_at(self->linebuf, self->cursor->x, self->cursor->y);
-    }
-    return ans;
-}
-
 bool
 screen_is_cursor_visible(const Screen *self) {
     return self->paused_rendering.expires_at ? self->paused_rendering.cursor_visible : self->modes.mDECTCEM;
@@ -1444,21 +1879,20 @@ screen_tab(Screen *self) {
     if (!found) found = self->columns - 1;
     if (found != self->cursor->x) {
         if (self->cursor->x < self->columns) {
-            linebuf_init_line(self->linebuf, self->cursor->y);
+            CPUCell *cpu_cell = linebuf_cpu_cells_for_line(self->linebuf, self->cursor->y) + self->cursor->x;
             combining_type diff = found - self->cursor->x;
-            CPUCell *cpu_cell = self->linebuf->line->cpu_cells + self->cursor->x;
             bool ok = true;
             for (combining_type i = 0; i < diff; i++) {
                 CPUCell *c = cpu_cell + i;
-                if (c->ch != ' ' && c->ch != 0) { ok = false; break; }
+                if (cell_has_text(c) && !cell_is_char(c, ' ')) { ok = false; break; }
             }
             if (ok) {
                 for (combining_type i = 0; i < diff; i++) {
                     CPUCell *c = cpu_cell + i;
-                    c->ch = ' '; zero_at_ptr_count(c->cc_idx, arraysz(c->cc_idx));
+                    cell_set_char(c, ' ');
                 }
-                cpu_cell->ch = '\t';
-                cpu_cell->cc_idx[0] = diff;
+                self->lc->count = 2; self->lc->chars[0] = '\t'; self->lc->chars[1] = diff;
+                cell_set_chars(cpu_cell, self->text_cache, self->lc);
             }
         }
         self->cursor->x = found;
@@ -1564,7 +1998,8 @@ screen_cursor_to_column(Screen *self, unsigned int column) {
     } \
     linebuf_clear_line(self->linebuf, bottom, true); \
     self->is_dirty = true; \
-    index_selection(self, &self->selections, true);
+    index_selection(self, &self->selections, true); \
+    clear_selection(&self->url_ranges);
 
 void
 screen_index(Screen *self) {
@@ -1685,6 +2120,8 @@ copy_specific_mode(Screen *self, unsigned int mode, const ScreenModes *src, Scre
         SIMPLE_MODE(DECARM)
         SIMPLE_MODE(BRACKETED_PASTE)
         SIMPLE_MODE(FOCUS_TRACKING)
+        SIMPLE_MODE(COLOR_PREFERENCE_NOTIFICATION)
+        SIMPLE_MODE(INBAND_RESIZE_NOTIFICATION)
         SIMPLE_MODE(DECCKM)
         SIMPLE_MODE(DECTCEM)
         SIMPLE_MODE(DECAWM)
@@ -1725,6 +2162,8 @@ copy_specific_modes(Screen *self, const ScreenModes *src, ScreenModes *dest) {
     copy_specific_mode(self, DECARM, src, dest);
     copy_specific_mode(self, BRACKETED_PASTE, src, dest);
     copy_specific_mode(self, FOCUS_TRACKING, src, dest);
+    copy_specific_mode(self, COLOR_PREFERENCE_NOTIFICATION, src, dest);
+    copy_specific_mode(self, INBAND_RESIZE_NOTIFICATION, src, dest);
     copy_specific_mode(self, DECCKM, src, dest);
     copy_specific_mode(self, DECTCEM, src, dest);
     copy_specific_mode(self, DECAWM, src, dest);
@@ -1784,6 +2223,7 @@ screen_cursor_position(Screen *self, unsigned int line, unsigned int column) {
         line += self->margin_top;
         line = MAX(self->margin_top, MIN(line, self->margin_bottom));
     }
+    self->cursor->position_changed_by_client_at = self->parsing_at;
     self->cursor->x = column; self->cursor->y = line;
     screen_ensure_bounds(self, false, in_margins);
 }
@@ -1811,6 +2251,11 @@ screen_cursor_at_a_shell_prompt(const Screen *self) {
 }
 
 bool
+screen_prompt_supports_click_events(const Screen *self) {
+    return (bool) self->prompt_settings.supports_click_events;
+}
+
+bool
 screen_fake_move_cursor_to_position(Screen *self, index_type start_x, index_type start_y) {
     SelectionBoundary a = {.x=start_x, .y=start_y}, b = {.x=self->cursor->x, .y=self->cursor->y};
     SelectionBoundary *start, *end; int key;
@@ -1823,8 +2268,8 @@ screen_fake_move_cursor_to_position(Screen *self, index_type start_x, index_type
         x_limit = MIN(x_limit, self->columns);
         bool found_non_empty_cell = false;
         while (x < x_limit) {
-            unsigned int w = linebuf_char_width_at(self->linebuf, x, y);
-            if (w == 0) {
+            const CPUCell *c = linebuf_cpu_cell_at(self->linebuf, x, y);
+            if (!cell_has_text(c)) {
                 // we only stop counting the cells in the line at an empty cell
                 // if at least one non-empty cell is found. zsh uses empty cells
                 // between the end of the text ad the right prompt. fish uses empty
@@ -1834,7 +2279,9 @@ screen_fake_move_cursor_to_position(Screen *self, index_type start_x, index_type
                 break;
             }
             found_non_empty_cell = true;
-            x += w;
+            if (c->is_multicell) {
+                x += mcd_x_limit(c);
+            } else x++;
             count += 1;  // zsh requires a single arrow press to move past dualwidth chars
         }
         if (!found_non_empty_cell) count++;  // blank line
@@ -1891,6 +2338,7 @@ screen_erase_in_line(Screen *self, unsigned int how, bool private) {
             break;
     }
     if (n > 0) {
+        nuke_multicell_char_intersecting_with(self, s, n, self->cursor->y, self->cursor->y + 1, false);
         screen_dirty_line_graphics(self, self->cursor->y, self->cursor->y, self->linebuf == self->main_linebuf);
         linebuf_init_line(self->linebuf, self->cursor->y);
         if (private) {
@@ -1899,7 +2347,7 @@ screen_erase_in_line(Screen *self, unsigned int how, bool private) {
             line_apply_cursor(self->linebuf->line, self->cursor, s, n, true);
         }
         self->is_dirty = true;
-        if (selection_has_screen_line(&self->selections, self->cursor->y)) clear_selection(&self->selections);
+        clear_intersecting_selections(self, self->cursor->y);
         linebuf_mark_line_dirty(self->linebuf, self->cursor->y);
     }
 }
@@ -1917,6 +2365,15 @@ screen_clear_scrollback(Screen *self) {
         self->scrolled_by = 0;
         dirty_scroll(self);
     }
+    LineBuf *orig = self->linebuf; self->linebuf = self->main_linebuf;
+    CPUCell *cells = linebuf_cpu_cells_for_line(self->linebuf, 0);
+    for (index_type x = 0; x < self->columns; x++) {
+        CPUCell *c = cells + x;
+        if (c->is_multicell && c->y > 0) {  // multiline char that extended into scrollback
+            nuke_multicell_char_at(self, x, 0, false);
+        }
+    }
+    self->linebuf = orig;
 }
 
 static Line* visual_line_(Screen *self, int y_);
@@ -1958,6 +2415,7 @@ screen_erase_in_display(Screen *self, unsigned int how, bool private) {
         :param bool private: when ``True`` character attributes are left unchanged
     */
     unsigned int a, b;
+    bool nuke_multicell_chars = true;
     switch(how) {
         case 0:
             a = self->cursor->y + 1; b = self->lines; break;
@@ -1965,12 +2423,14 @@ screen_erase_in_display(Screen *self, unsigned int how, bool private) {
             a = 0; b = self->cursor->y; break;
         case 22:
             screen_move_into_scrollback(self);
+            nuke_multicell_chars = false;  // they have been moved into scrollback and we would get double deletions
             how = 2;
             /* fallthrough */
         case 2:
         case 3:
             grman_clear(self->grman, how == 3, self->cell_size);
-            a = 0; b = self->lines; break;
+            a = 0; b = self->lines; nuke_multicell_chars = false;
+            break;
         default:
             return;
     }
@@ -1984,8 +2444,10 @@ screen_erase_in_display(Screen *self, unsigned int how, bool private) {
                 linebuf_clear_attrs_and_dirty(self->linebuf, i);
             }
         } else linebuf_clear_lines(self->linebuf, self->cursor, a, b);
+        if (nuke_multicell_chars) nuke_multicell_char_intersecting_with(self, 0, self->columns, a, b, false);
         self->is_dirty = true;
         if (selection_intersects_screen_lines(&self->selections, a, b)) clear_selection(&self->selections);
+        if (selection_intersects_screen_lines(&self->url_ranges, a, b)) clear_selection(&self->url_ranges);
     }
     if (how < 2) {
         screen_erase_in_line(self, how, private);
@@ -2001,11 +2463,29 @@ screen_insert_lines(Screen *self, unsigned int count) {
     unsigned int top = self->margin_top, bottom = self->margin_bottom;
     if (count == 0) count = 1;
     if (top <= self->cursor->y && self->cursor->y <= bottom) {
+        // remove split multiline chars at top edge
+        CPUCell *cells = linebuf_cpu_cells_for_line(self->linebuf, self->cursor->y);
+        for (index_type x = 0; x < self->columns; x++) {
+            if (cells[x].is_multicell && cells[x].y) nuke_multicell_char_at(self, x, self->cursor->y, false);
+        }
         screen_dirty_line_graphics(self, top, bottom, self->linebuf == self->main_linebuf);
         linebuf_insert_lines(self->linebuf, count, self->cursor->y, bottom);
         self->is_dirty = true;
-        clear_selection(&self->selections);
+        clear_all_selections(self);
         screen_carriage_return(self);
+        // remove split multiline chars at bottom of screen
+        cells = linebuf_cpu_cells_for_line(self->linebuf, bottom);
+        for (index_type x = 0; x < self->columns; x++) {
+            if (cells[x].is_multicell) {
+                index_type y_limit = cells[x].scale;
+                if (cells[x].y + 1u < y_limit) {
+                    index_type orig = self->lines;
+                    self->lines = bottom + 1;
+                    nuke_multicell_char_at(self, x, bottom, false);
+                    self->lines = orig;
+                }
+            }
+        }
     }
 }
 
@@ -2028,10 +2508,15 @@ screen_delete_lines(Screen *self, unsigned int count) {
     unsigned int top = self->margin_top, bottom = self->margin_bottom;
     if (count == 0) count = 1;
     if (top <= self->cursor->y && self->cursor->y <= bottom) {
+        index_type y = self->cursor->y;
+        nuke_multiline_char_intersecting_with(self, 0, self->columns, y, y + 1, false);
+        y += count;
+        y = MIN(bottom, y);
+        nuke_multiline_char_intersecting_with(self, 0, self->columns, y, y + 1, false);
         screen_dirty_line_graphics(self, top, bottom, self->linebuf == self->main_linebuf);
         linebuf_delete_lines(self->linebuf, count, self->cursor->y, bottom);
         self->is_dirty = true;
-        clear_selection(&self->selections);
+        clear_all_selections(self);
         screen_carriage_return(self);
     }
 }
@@ -2043,12 +2528,12 @@ screen_insert_characters(Screen *self, unsigned int count) {
     if (self->cursor->y <= bottom) {
         unsigned int x = self->cursor->x;
         unsigned int num = MIN(self->columns - x, count);
+        insert_characters(self, x, num, self->cursor->y, false);
         linebuf_init_line(self->linebuf, self->cursor->y);
-        line_right_shift(self->linebuf->line, x, num);
         line_apply_cursor(self->linebuf->line, self->cursor, x, num, true);
         linebuf_mark_line_dirty(self->linebuf, self->cursor->y);
         self->is_dirty = true;
-        if (selection_has_screen_line(&self->selections, self->cursor->y)) clear_selection(&self->selections);
+        clear_intersecting_selections(self, self->cursor->y);
     }
 }
 
@@ -2063,6 +2548,22 @@ screen_repeat_character(Screen *self, unsigned int count) {
     }
 }
 
+static void
+remove_characters(Screen *self, index_type at, index_type num, index_type y, bool replace_with_spaces) {
+    // delete num chars at x=at setting them to the value of the num chars at [at + num, at + num + num)
+    // multiline chars at x >= at are deleted and multicell chars split at x=at
+    // and x=at + num - 1 are deleted
+    nuke_multiline_char_intersecting_with(self, at, self->columns, y, y + 1, replace_with_spaces);
+    nuke_split_multicell_char_at_left_boundary(self, at, y, replace_with_spaces);
+    CPUCell *cp; GPUCell *gp;
+    linebuf_init_cells(self->linebuf, y, &cp, &gp);
+    // left shift
+    for (index_type i = at; i < self->columns - num; i++) {
+        cp[i] = cp[i+num]; gp[i] = gp[i+num];
+    }
+    nuke_incomplete_single_line_multicell_chars_in_range(self, at, self->columns, y, replace_with_spaces);
+}
+
 void
 screen_delete_characters(Screen *self, unsigned int count) {
     // Delete characters, later characters are moved left
@@ -2071,26 +2572,27 @@ screen_delete_characters(Screen *self, unsigned int count) {
     if (self->cursor->y <= bottom) {
         unsigned int x = self->cursor->x;
         unsigned int num = MIN(self->columns - x, count);
+        remove_characters(self, x, num, self->cursor->y, false);
         linebuf_init_line(self->linebuf, self->cursor->y);
-        left_shift_line(self->linebuf->line, x, num);
         line_apply_cursor(self->linebuf->line, self->cursor, self->columns - num, num, true);
         linebuf_mark_line_dirty(self->linebuf, self->cursor->y);
         self->is_dirty = true;
-        if (selection_has_screen_line(&self->selections, self->cursor->y)) clear_selection(&self->selections);
+        clear_intersecting_selections(self, self->cursor->y);
     }
 }
 
 void
 screen_erase_characters(Screen *self, unsigned int count) {
-    // Delete characters replacing them by spaces
+    // Delete characters clearing the cells
     if (count == 0) count = 1;
     unsigned int x = self->cursor->x;
     unsigned int num = MIN(self->columns - x, count);
+    nuke_multicell_char_intersecting_with(self, x, x + num, self->cursor->y, self->cursor->y + 1, false);
     linebuf_init_line(self->linebuf, self->cursor->y);
     line_apply_cursor(self->linebuf->line, self->cursor, x, num, true);
     linebuf_mark_line_dirty(self->linebuf, self->cursor->y);
     self->is_dirty = true;
-    if (selection_has_screen_line(&self->selections, self->cursor->y)) clear_selection(&self->selections);
+    clear_intersecting_selections(self, self->cursor->y);
 }
 
 // }}}
@@ -2177,8 +2679,6 @@ screen_manipulate_title_stack(Screen *self, unsigned int op, unsigned int which)
 
 void
 report_device_status(Screen *self, unsigned int which, bool private) {
-    // We don't implement the private device status codes, since I haven't come
-    // across any programs that use them
     unsigned int x, y;
     static char buf[64];
     switch(which) {
@@ -2196,6 +2696,10 @@ report_device_status(Screen *self, unsigned int which, bool private) {
             int sz = snprintf(buf, sizeof(buf) - 1, "%s%u;%uR", (private ? "?": ""), y + 1, x + 1);
             if (sz > 0) write_escape_code_to_child(self, ESC_CSI, buf);
             break;
+        case 996: // https://github.com/contour-terminal/contour/blob/master/docs/vt-extensions/color-palette-update-notifications.md
+            if (private) {
+                CALLBACK("report_color_scheme_preference", NULL);
+            } break;
     }
 }
 
@@ -2219,6 +2723,8 @@ report_mode_status(Screen *self, unsigned int which, bool private) {
         KNOWN_MODE(DECCKM);
         KNOWN_MODE(BRACKETED_PASTE);
         KNOWN_MODE(FOCUS_TRACKING);
+        KNOWN_MODE(COLOR_PREFERENCE_NOTIFICATION);
+        KNOWN_MODE(INBAND_RESIZE_NOTIFICATION);
 #undef KNOWN_MODE
         case ALTERNATE_SCREEN:
             ans = self->linebuf == self->alt_linebuf ? 1 : 2; break;
@@ -2302,6 +2808,11 @@ set_dynamic_color(Screen *self, unsigned int code, PyObject *color) {
 }
 
 void
+color_control(Screen *self, unsigned int code, PyObject *spec) {
+    if (spec) CALLBACK("color_control", "IO", code, spec);
+}
+
+void
 clipboard_control(Screen *self, int code, PyObject *data) {
     if (code == 52 || code == -52) { CALLBACK("clipboard_control", "OO", data, code == -52 ? Py_True: Py_False); }
     else { CALLBACK("clipboard_control", "OO", data, Py_None);}
@@ -2321,6 +2832,7 @@ parse_prompt_mark(Screen *self, char *buf, PromptKind *pk) {
         if (strcmp(token, "k=s") == 0) *pk = SECONDARY_PROMPT;
         else if (strcmp(token, "redraw=0") == 0) self->prompt_settings.redraws_prompts_at_all = 0;
         else if (strcmp(token, "special_key=1") == 0) self->prompt_settings.uses_special_keys_for_cursor_movement = 1;
+        else if (strcmp(token, "click_events=1") == 0) self->prompt_settings.supports_click_events = 1;
     }
 }
 
@@ -2455,8 +2967,7 @@ screen_request_capabilities(Screen *self, char c, const char *query) {
             if (strcmp(" q", query) == 0) {
                 // cursor shape DECSCUSR
                 switch(self->cursor->shape) {
-                    case NO_CURSOR_SHAPE:
-                    case NUM_OF_CURSOR_SHAPES:
+                    case NO_CURSOR_SHAPE: case CURSOR_HOLLOW: case NUM_OF_CURSOR_SHAPES:
                         shape = 1; break;
                     case CURSOR_BLOCK:
                         shape = self->cursor->non_blinking ? 2 : 0; break;
@@ -2499,6 +3010,7 @@ copy_selections(Selections *dest, const Selections *src) {
     }
     dest->count = src->count;
     for (unsigned i = 0; i < dest->count; i++) memcpy(dest->items + i, src->items + i, sizeof(dest->items[0]));
+    dest->last_rendered_count = src->last_rendered_count;
     return true;
 }
 
@@ -2528,7 +3040,7 @@ screen_pause_rendering(Screen *self, bool pause, int for_in_ms) {
     memcpy(&self->paused_rendering.color_profile, self->color_profile, sizeof(self->paused_rendering.color_profile));
     if (!self->paused_rendering.linebuf || self->paused_rendering.linebuf->xnum != self->columns || self->paused_rendering.linebuf->ynum != self->lines) {
         if (self->paused_rendering.linebuf) Py_CLEAR(self->paused_rendering.linebuf);
-        self->paused_rendering.linebuf = alloc_linebuf(self->lines, self->columns);
+        self->paused_rendering.linebuf = alloc_linebuf(self->lines, self->columns, self->text_cache);
         if (!self->paused_rendering.linebuf) { PyErr_Clear(); self->paused_rendering.expires_at = 0; return false; }
     }
     for (index_type y = 0; y < self->lines; y++) {
@@ -2605,8 +3117,7 @@ screen_has_marker(Screen *self) {
     return self->marker != NULL;
 }
 
-static uint32_t diacritic_to_rowcolumn(combining_type m) {
-    char_type c = codepoint_for_mark(m);
+static uint32_t diacritic_to_rowcolumn(char_type c) {
     return diacritic_to_num(c);
 }
 
@@ -2643,21 +3154,22 @@ screen_render_line_graphics(Screen *self, Line *line, int32_t row) {
         uint32_t cur_img_id_higher8bits = 0;
         uint32_t cur_img_row = 0;
         uint32_t cur_img_col = 0;
-        if (cpu_cell->ch == IMAGE_PLACEHOLDER_CHAR) {
+        if (cell_first_char(cpu_cell, self->text_cache) == IMAGE_PLACEHOLDER_CHAR) {
             line->attrs.has_image_placeholders = true;
             // The lower 24 bits of the image id are encoded in the foreground
             // color, and the placement id is (optionally) in the underline color.
             cur_img_id_lower24bits = color_to_id(gpu_cell->fg);
             cur_placement_id = color_to_id(gpu_cell->decoration_fg);
+            text_in_cell(cpu_cell, self->text_cache, self->lc);
             // If the char has diacritics, use them as row and column indices.
-            if (cpu_cell->cc_idx[0])
-                cur_img_row = diacritic_to_rowcolumn(cpu_cell->cc_idx[0]);
-            if (cpu_cell->cc_idx[1])
-                cur_img_col = diacritic_to_rowcolumn(cpu_cell->cc_idx[1]);
+            if (self->lc->count > 1 && self->lc->chars[1])
+                cur_img_row = diacritic_to_rowcolumn(self->lc->chars[1]);
+            if (self->lc->count > 2 && self->lc->chars[2])
+                cur_img_col = diacritic_to_rowcolumn(self->lc->chars[2]);
             // The third diacritic is used to encode the higher 8 bits of the
             // image id (optional).
-            if (cpu_cell->cc_idx[2])
-                cur_img_id_higher8bits = diacritic_to_rowcolumn(cpu_cell->cc_idx[2]);
+            if (self->lc->count > 3 && self->lc->chars[3])
+                cur_img_id_higher8bits = diacritic_to_rowcolumn(self->lc->chars[3]);
         }
         // The current run is continued if the lower 24 bits of the image id and
         // the placement id are the same as in the previous cell and everything
@@ -2684,7 +3196,7 @@ screen_render_line_graphics(Screen *self, Line *line, int32_t row) {
                     prev_img_row - 1, run_length, 1, self->cell_size);
             }
             // Start a new run.
-            if (cpu_cell->ch == IMAGE_PLACEHOLDER_CHAR) {
+            if (cell_first_char(cpu_cell, self->text_cache) == IMAGE_PLACEHOLDER_CHAR) {
                 run_length = 1;
                 if (!cur_img_col) cur_img_col = 1;
                 if (!cur_img_row) cur_img_row = 1;
@@ -2742,9 +3254,10 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
             for (index_type y = 0; y < self->lines; y++) {
                 linebuf_init_line(linebuf, y);
                 if (linebuf->line->attrs.has_dirty_text) {
-                    render_line(fonts_data, linebuf->line, y, &self->paused_rendering.cursor, self->disable_ligatures);
+                    render_line(fonts_data, linebuf->line, y, &self->paused_rendering.cursor, self->disable_ligatures, self->lc);
                     screen_render_line_graphics(self, linebuf->line, y);
-                    if (linebuf->line->attrs.has_dirty_text && screen_has_marker(self)) mark_text_in_line(self->marker, linebuf->line);
+                    if (linebuf->line->attrs.has_dirty_text && screen_has_marker(self)) mark_text_in_line(
+                            self->marker, linebuf->line, &self->as_ansi_buf);
                     linebuf_mark_line_clean(linebuf, y);
                 }
                 update_line_data(linebuf->line, y, address);
@@ -2755,7 +3268,6 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
     const bool is_overlay_active = screen_is_overlay_active(self);
     unsigned int history_line_added_count = self->history_line_added_count;
     index_type lnum;
-    bool was_dirty = self->is_dirty;
     screen_reset_dirty(self);
     update_overlay_position(self);
     if (self->scrolled_by) self->scrolled_by = MIN(self->scrolled_by + history_line_added_count, self->historybuf->count);
@@ -2767,8 +3279,8 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
         // the unicode placeholder was first scanned can alter it.
         screen_render_line_graphics(self, self->historybuf->line, y - self->scrolled_by);
         if (self->historybuf->line->attrs.has_dirty_text) {
-            render_line(fonts_data, self->historybuf->line, lnum, self->cursor, self->disable_ligatures);
-            if (screen_has_marker(self)) mark_text_in_line(self->marker, self->historybuf->line);
+            render_line(fonts_data, self->historybuf->line, lnum, self->cursor, self->disable_ligatures, self->lc);
+            if (screen_has_marker(self)) mark_text_in_line(self->marker, self->historybuf->line, &self->as_ansi_buf);
             historybuf_mark_line_clean(self->historybuf, lnum);
         }
         update_line_data(self->historybuf->line, y, address);
@@ -2778,9 +3290,10 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
         linebuf_init_line(self->linebuf, lnum);
         if (self->linebuf->line->attrs.has_dirty_text ||
             (cursor_has_moved && (self->cursor->y == lnum || self->last_rendered.cursor_y == lnum))) {
-            render_line(fonts_data, self->linebuf->line, lnum, self->cursor, self->disable_ligatures);
+            render_line(fonts_data, self->linebuf->line, lnum, self->cursor, self->disable_ligatures, self->lc);
             screen_render_line_graphics(self, self->linebuf->line, y - self->scrolled_by);
-            if (self->linebuf->line->attrs.has_dirty_text && screen_has_marker(self)) mark_text_in_line(self->marker, self->linebuf->line);
+            if (self->linebuf->line->attrs.has_dirty_text && screen_has_marker(self)) mark_text_in_line(
+                    self->marker, self->linebuf->line, &self->as_ansi_buf);
             if (is_overlay_active && lnum == self->overlay_line.ynum) render_overlay_line(self, self->linebuf->line, fonts_data);
             linebuf_mark_line_clean(self->linebuf, lnum);
         }
@@ -2793,7 +3306,6 @@ screen_update_cell_data(Screen *self, void *address, FONTS_DATA_HANDLE fonts_dat
         }
         update_overlay_line_data(self, address);
     }
-    if (was_dirty) clear_selection(&self->url_ranges);
 }
 
 static bool
@@ -2826,47 +3338,6 @@ num_lines_between_selection_boundaries(const SelectionBoundary *a, const Selecti
     if (selection_boundary_less_than(a, b)) { before = a; after = b; }
     else { before = b; after = a; }
     return before->y - after->y;
-}
-
-typedef Line*(linefunc_t)(Screen*, int);
-
-static Line*
-init_line(Screen *self, index_type y) {
-    linebuf_init_line(self->linebuf, y);
-    if (y == 0 && self->linebuf == self->main_linebuf) {
-        if (history_buf_endswith_wrap(self->historybuf)) self->linebuf->line->attrs.is_continued = true;
-    }
-    return self->linebuf->line;
-}
-
-static Line*
-visual_line_(Screen *self, int y_) {
-    index_type y = MAX(0, y_);
-    if (self->scrolled_by) {
-        if (y < self->scrolled_by) {
-            historybuf_init_line(self->historybuf, self->scrolled_by - 1 - y, self->historybuf->line);
-            return self->historybuf->line;
-        }
-        y -= self->scrolled_by;
-    }
-    return init_line(self, y);
-}
-
-static Line*
-range_line_(Screen *self, int y) {
-    if (y < 0) {
-        historybuf_init_line(self->historybuf, -(y + 1), self->historybuf->line);
-        return self->historybuf->line;
-    }
-    return init_line(self, y);
-}
-
-static Line*
-checked_range_line(Screen *self, int y) {
-    if (
-        (y < 0 && -(y + 1) >= (int)self->historybuf->count) || y >= (int)self->lines
-    ) return NULL;
-    return range_line_(self, y);
 }
 
 static bool
@@ -2957,6 +3428,19 @@ xrange_for_iteration(const IterationData *idata, const int y, const Line *line) 
     return ans;
 }
 
+static XRange
+xrange_for_iteration_with_multicells(const IterationData *idata, const int y, const Line *line) {
+    XRange ans = xrange_for_iteration(idata, y, line);
+    if (ans.x_limit > ans.x) {
+        CPUCell *c; index_type ml;
+        if (ans.x && (c = &line->cpu_cells[ans.x])->is_multicell && c->x) ans.x = ans.x > c->x ? ans.x - c->x : 0;
+        if (ans.x_limit < line->xnum && (c = &line->cpu_cells[ans.x_limit-1])->is_multicell && c->x + 1u < (ml = mcd_x_limit(c))) {
+            ans.x_limit += ml - 1 - c->x; if (ans.x_limit > line->xnum) ans.x_limit = line->xnum;
+        }
+    }
+    return ans;
+}
+
 static bool
 iteration_data_is_empty(const Screen *self, const IterationData *idata) {
     if (idata->y >= idata->y_limit) return true;
@@ -2973,15 +3457,22 @@ static void
 apply_selection(Screen *self, uint8_t *data, Selection *s, uint8_t set_mask) {
     iteration_data(s, &s->last_rendered, self->columns, -self->historybuf->count, self->scrolled_by);
     Line *line;
-
-    for (int y = MAX(0, s->last_rendered.y); y < s->last_rendered.y_limit && y < (int)self->lines; y++) {
+    const int y_min = MAX(0, s->last_rendered.y), y_limit = MIN(s->last_rendered.y_limit, (int)self->lines);
+    for (int y = y_min; y < y_limit; y++) {
         if (self->paused_rendering.expires_at) {
             linebuf_init_line(self->paused_rendering.linebuf, y);
             line = self->paused_rendering.linebuf->line;
         } else line = visual_line_(self, y);
         uint8_t *line_start = data + self->columns * y;
-        XRange xr = xrange_for_iteration(&s->last_rendered, y, line);
-        for (index_type x = xr.x; x < xr.x_limit; x++) line_start[x] |= set_mask;
+        XRange xr = xrange_for_iteration_with_multicells(&s->last_rendered, y, line);
+        for (index_type x = xr.x; x < xr.x_limit; x++) {
+            line_start[x] |= set_mask;
+            CPUCell *c = &line->cpu_cells[x];
+            if (c->is_multicell && c->scale > 1) {
+                for (int ym = MAX(0, y - c->y); ym < y; ym++) data[self->columns * ym + x] |= set_mask;
+                for (int ym = y + 1; ym < MIN((int)self->lines, y + c->scale - c->y); ym++) data[self->columns * ym + x] |= set_mask;
+            }
+        }
     }
     s->last_rendered.y = MAX(0, s->last_rendered.y);
 }
@@ -3019,9 +3510,10 @@ limit_without_trailing_whitespace(const Line *line, index_type limit) {
     if (!limit) return limit;
     if (limit > line->xnum) limit = line->xnum;
     while (limit > 0) {
-        CPUCell *cell = line->cpu_cells + limit - 1;
-        if (cell->cc_idx[0]) break;
-        switch(cell->ch) {
+        const CPUCell *cell = line->cpu_cells + limit - 1;
+        if (cell->is_multicell && (cell->x || cell->y)) { limit--; continue; }
+        if (cell->ch_is_idx) break;
+        switch(cell->ch_or_idx) {
             case ' ': case '\t': case '\n': case '\r': case 0: break;
             default:
                 return limit;
@@ -3031,75 +3523,144 @@ limit_without_trailing_whitespace(const Line *line, index_type limit) {
     return limit;
 }
 
+static void
+flag_selection_to_extract_text(Screen *self, const Selection *s, int *miny, int *y_limit) {
+    IterationData idata;
+    bool has_history = self->linebuf == self->main_linebuf;
+    iteration_data(s, &idata, self->columns, has_history ? -self->historybuf->count : 0, 0);
+    Line *line;
+    *miny = idata.y; *y_limit = MIN(idata.y_limit, (int)self->lines);
+    if (*miny >= *y_limit) return;
+    static const int max_scale = ( (1u << SCALE_BITS) - 1u);
+    for (int y = idata.y - max_scale; y < *y_limit; y++) {
+        line = checked_range_line(self, y);
+        if (line) for (index_type x = 0; x < line->xnum; x++) line->cpu_cells[x].temp_flag = 0;
+    }
+    Line temp = {.xnum=self->columns, .text_cache=self->text_cache};
+    for (int y = idata.y; y < *y_limit; y++) {
+        range_line(self, y, &temp);
+        CPUCell *c;
+        XRange xr = xrange_for_iteration_with_multicells(&idata, y, &temp);
+        for (index_type x = xr.x; x < xr.x_limit; x++) {
+            c = temp.cpu_cells + x;
+            c->temp_flag = 1;
+            if (c->is_multicell && c->y) {
+                for (int ym = y - c->y; ym < y; ym++) {
+                    line = checked_range_line(self, ym);
+                    if (line) {
+                        line->cpu_cells[x].temp_flag = 1;
+                        *miny = MIN(*miny, ym);
+                    }
+                }
+            }
+        }
+    }
+    // remove lines from bottom that contain only y > 0 cells from multicell
+    while (*y_limit > *miny) {
+        range_line(self, *y_limit - 1, &temp);
+        for (index_type x = 0; x < temp.xnum; x++) {
+            if (temp.cpu_cells[x].temp_flag && temp.cpu_cells[x].ch_and_idx && (!temp.cpu_cells[x].is_multicell || !temp.cpu_cells[x].y)) return;
+        }
+        (*y_limit)--;
+    }
+}
+
 static PyObject*
 text_for_range(Screen *self, const Selection *sel, bool insert_newlines, bool strip_trailing_whitespace) {
-    IterationData idata;
-    iteration_data(sel, &idata, self->columns, -self->historybuf->count, 0);
-    int limit = MIN((int)self->lines, idata.y_limit);
-    PyObject *ans = PyTuple_New(limit - idata.y);
-    if (!ans) return NULL;
-    for (int i = 0, y = idata.y; y < limit; y++, i++) {
+    int min_y, y_limit;
+    flag_selection_to_extract_text(self, sel, &min_y, &y_limit);
+    if (min_y >= y_limit) return PyTuple_New(0);
+    size_t before = self->as_ansi_buf.len;
+    RAII_PyObject(ans, PyTuple_New(y_limit - min_y));
+    RAII_PyObject(nl, PyUnicode_FromString("\n"));
+    RAII_PyObject(empty, PyUnicode_FromString(""));
+    if (!ans || !nl || !empty) return NULL;
+    for (int i = 0, y = min_y; y < y_limit; y++, i++) {
         Line *line = range_line_(self, y);
-        XRange xr = xrange_for_iteration(&idata, y, line);
-        index_type x_limit = xr.x_limit;
+        index_type x_limit = line->xnum, x_start = 0;
+        while (x_limit && !line->cpu_cells[x_limit - 1].temp_flag) x_limit--;
+        while (x_start < x_limit && !line->cpu_cells[x_start].temp_flag) x_start++;
+        bool is_only_whitespace_line = false;
         if (strip_trailing_whitespace) {
             index_type new_limit = limit_without_trailing_whitespace(line, x_limit);
             if (new_limit != x_limit) {
                 x_limit = new_limit;
-                if (!x_limit) {
-                    PyObject *text = PyUnicode_FromString("\n");
-                    if (text == NULL) { Py_DECREF(ans); return PyErr_NoMemory(); }
-                    PyTuple_SET_ITEM(ans, i, text);
-                    continue;
-                }
+                is_only_whitespace_line = new_limit <= x_start;
             }
         }
-        PyObject *text = unicode_in_range(line, xr.x, x_limit, true, insert_newlines && y != limit-1, false);
-        if (text == NULL) { Py_DECREF(ans); return PyErr_NoMemory(); }
+        const bool is_first_line = y == min_y, is_last_line = y + 1 >= y_limit;
+        const bool add_trailing_newline = insert_newlines && !is_last_line;
+        PyObject *text = NULL;
+        if (x_limit <= x_start && (is_only_whitespace_line || line_is_empty(line))) {
+            // we want a newline on only whitespace lines even if they are continued
+            text = add_trailing_newline ? nl : empty;
+            text = Py_NewRef(text);
+        } else {
+            while (x_start < x_limit) {
+                index_type end = x_start;
+                while (end < x_limit && line->cpu_cells[end].temp_flag) end++;
+                if (!unicode_in_range(line, x_start, end, true, add_trailing_newline, false, !is_first_line, &self->as_ansi_buf)) return PyErr_NoMemory();
+                x_start = MAX(x_start + 1, end);
+            }
+            text = PyUnicode_FromKindAndData(PyUnicode_4BYTE_KIND, self->as_ansi_buf.buf + before, self->as_ansi_buf.len - before);
+        }
+        self->as_ansi_buf.len = before;
+        if (!text) return NULL;
         PyTuple_SET_ITEM(ans, i, text);
     }
-    return ans;
+    return Py_NewRef(ans);
 }
 
 static PyObject*
 ansi_for_range(Screen *self, const Selection *sel, bool insert_newlines, bool strip_trailing_whitespace) {
-    IterationData idata;
-    iteration_data(sel, &idata, self->columns, -self->historybuf->count, 0);
-    int limit = MIN((int)self->lines, idata.y_limit);
-    RAII_PyObject(ans, PyTuple_New(limit - idata.y + 1));
+    int min_y, y_limit;
+    flag_selection_to_extract_text(self, sel, &min_y, &y_limit);
+    if (min_y >= y_limit) return PyTuple_New(0);
+    ANSILineState s = {.output_buf=&self->as_ansi_buf};
+    s.output_buf->active_hyperlink_id = 0; s.output_buf->len = 0;
+    RAII_PyObject(ans, PyTuple_New(y_limit - min_y + 1));
     RAII_PyObject(nl, PyUnicode_FromString("\n"));
     if (!ans || !nl) return NULL;
-    ANSIBuf output = {0};
-    const GPUCell *prev_cell = NULL;
     bool has_escape_codes = false;
     bool need_newline = false;
-    for (int i = 0, y = idata.y; y < limit; y++, i++) {
+    for (int i = 0, y = min_y; y < y_limit; y++, i++) {
+        const bool is_first_line = y == min_y;
+        s.output_buf->len = 0;
         Line *line = range_line_(self, y);
-        XRange xr = xrange_for_iteration(&idata, y, line);
-        output.len = 0;
-        char_type prefix_char = need_newline ? '\n' : 0;
-        index_type x_limit = xr.x_limit;
+        index_type x_limit = line->xnum, x_start = 0;
+        while (x_limit && !line->cpu_cells[x_limit - 1].temp_flag) x_limit--;
+        while (x_start < x_limit && !line->cpu_cells[x_start].temp_flag) x_start++;
+        bool is_only_whitespace_line = false;
         if (strip_trailing_whitespace) {
             index_type new_limit = limit_without_trailing_whitespace(line, x_limit);
             if (new_limit != x_limit) {
                 x_limit = new_limit;
-                if (!x_limit) {
-                    PyTuple_SET_ITEM(ans, i, nl);
-                    continue;
-                }
+                is_only_whitespace_line = new_limit <= x_start;
             }
         }
-        if (line_as_ansi(line, &output, &prev_cell, xr.x, x_limit, prefix_char)) has_escape_codes = true;
-        need_newline = insert_newlines && !line->gpu_cells[line->xnum-1].attrs.next_char_was_wrapped;
-        PyObject *t = PyUnicode_FromKindAndData(PyUnicode_4BYTE_KIND, output.buf, output.len);
-        if (!t) return NULL;
-        PyTuple_SET_ITEM(ans, i, t);
+
+        if (x_limit <= x_start && (is_only_whitespace_line || line_is_empty(line))) {
+            // we want a newline on only whitespace lines even if they are continued
+            if (insert_newlines) need_newline = true;
+        } else {
+            char_type prefix_char = need_newline ? '\n' : 0;
+            while (x_start < x_limit) {
+                index_type end = x_start;
+                while (end < x_limit && line->cpu_cells[end].temp_flag) end++;
+                if (line_as_ansi(line, &s, x_start, end, prefix_char, !is_first_line)) has_escape_codes = true;
+                need_newline = insert_newlines && !line->cpu_cells[line->xnum-1].next_char_was_wrapped;
+                prefix_char = 0;
+                x_start = MAX(x_start + 1, end);
+            }
+            PyObject *t = PyUnicode_FromKindAndData(PyUnicode_4BYTE_KIND, s.output_buf->buf, s.output_buf->len);
+            if (!t) return NULL;
+            PyTuple_SET_ITEM(ans, i, t);
+        }
     }
-    PyObject *t = PyUnicode_FromFormat("%s%s", has_escape_codes ? "\x1b[m" : "", output.active_hyperlink_id ? "\x1b]8;;\x1b\\" : "");
+    PyObject *t = PyUnicode_FromFormat("%s%s", has_escape_codes ? "\x1b[m" : "", s.output_buf->active_hyperlink_id ? "\x1b]8;;\x1b\\" : "");
     if (!t) return NULL;
     PyTuple_SET_ITEM(ans, PyTuple_GET_SIZE(ans) - 1, t);
-    Py_INCREF(ans);
-    return ans;
+    return Py_NewRef(ans);
 }
 
 
@@ -3133,30 +3694,24 @@ extend_tuple(PyObject *a, PyObject *b) {
 
 static PyObject*
 current_url_text(Screen *self, PyObject *args UNUSED) {
-    PyObject *empty_string = PyUnicode_FromString(""), *ans = NULL;
+    RAII_PyObject(empty_string, PyUnicode_FromString(""));
     if (!empty_string) return NULL;
+    RAII_PyObject(ans, NULL);
     for (size_t i = 0; i < self->url_ranges.count; i++) {
         Selection *s = self->url_ranges.items + i;
         if (!is_selection_empty(s)) {
-            PyObject *temp = text_for_range(self, s, false, false);
-            if (!temp) goto error;
-            PyObject *text = PyUnicode_Join(empty_string, temp);
-            Py_CLEAR(temp);
-            if (!text) goto error;
+            RAII_PyObject(temp, text_for_range(self, s, false, false));
+            if (!temp) return NULL;
+            RAII_PyObject(text, PyUnicode_Join(empty_string, temp));
+            if (!text) return NULL;
             if (ans) {
-                PyObject *t = ans;
-                ans = PyUnicode_Concat(ans, text);
-                Py_CLEAR(text); Py_CLEAR(t);
-                if (!ans) goto error;
-            } else ans = text;
+                PyObject *t = PyUnicode_Concat(ans, text);
+                if (!t) return NULL;
+                Py_CLEAR(ans); ans = t;
+            } else ans = Py_NewRef(text);
         }
     }
-    Py_CLEAR(empty_string);
-    if (!ans) Py_RETURN_NONE;
-    return ans;
-error:
-    Py_CLEAR(empty_string); Py_CLEAR(ans);
-    return NULL;
+    return Py_NewRef(ans ? ans : Py_None);
 }
 
 
@@ -3188,67 +3743,56 @@ screen_open_url(Screen *self) {
 // }}}
 
 // URLs {{{
+static index_type
+get_last_hostname_char_pos(Line *line, index_type url_start) {
+    index_type slash_count = 0;
+    while (url_start < line->xnum) {
+        index_type pos = find_char(line, url_start, '/');
+        if (pos >= line->xnum) return line->xnum;
+        if (++slash_count > 2) return prev_char_pos(line, pos, 1);
+        url_start = next_char_pos(line, pos, 1);
+    }
+    return line->xnum;
+}
+
 static void
-extend_url(Screen *screen, Line *line, index_type *x, index_type *y, char_type sentinel, bool newlines_allowed, index_type last_hostname_char_pos) {
+extend_url(Screen *screen, Line *line, index_type *x, index_type *y, char_type sentinel, bool newlines_allowed, index_type last_hostname_char_pos, index_type scale) {
     unsigned int count = 0;
     bool has_newline = false;
     index_type orig_y = *y;
-    while(count++ < 10) {
+    while (count++ < 10) {
         bool in_hostname = last_hostname_char_pos >= line->xnum;
-        has_newline = !line->gpu_cells[line->xnum-1].attrs.next_char_was_wrapped;
-        if (*x != line->xnum - 1 || (!newlines_allowed && has_newline)) break;
+        has_newline = !line->cpu_cells[line->xnum-1].next_char_was_wrapped;
+        if (next_char_pos(line, *x, 1) < line->xnum || (!newlines_allowed && has_newline)) break;
         bool next_line_starts_with_url_chars = false;
-        line = screen_visual_line(screen, *y + 2);
+        line = screen_visual_line(screen, *y + 2 * scale);
         if (line) {
-            next_line_starts_with_url_chars = line_startswith_url_chars(line, in_hostname);
-            has_newline = !line->attrs.is_continued;
+            next_line_starts_with_url_chars = line_startswith_url_chars(line, in_hostname, screen->lc);
+            has_newline = !visual_line_is_continued(screen, *y + 2 * scale);
             if (next_line_starts_with_url_chars && has_newline && !newlines_allowed) next_line_starts_with_url_chars = false;
-            if (sentinel && next_line_starts_with_url_chars && line->cpu_cells[0].ch == sentinel) next_line_starts_with_url_chars = false;
+            if (sentinel && next_line_starts_with_url_chars && cell_is_char(line->cpu_cells, sentinel)) next_line_starts_with_url_chars = false;
         }
-        line = screen_visual_line(screen, *y + 1);
+        line = screen_visual_line(screen, *y + scale);
         if (!line) break;
         if (in_hostname) {
-            for (last_hostname_char_pos = 0; last_hostname_char_pos < line->xnum; last_hostname_char_pos++) {
-                if (line->cpu_cells[last_hostname_char_pos].ch == '/') {
-                    if (last_hostname_char_pos > 0) last_hostname_char_pos--;
-                    else { in_hostname = false; last_hostname_char_pos = line->xnum; }
-                    break;
-                }
+            last_hostname_char_pos = find_char(line, 0, '/');
+            if (last_hostname_char_pos < line->xnum) {
+                last_hostname_char_pos = prev_char_pos(line, last_hostname_char_pos, 1);
+                if (last_hostname_char_pos >= line->xnum) in_hostname = false;
             }
         }
-        index_type new_x = line_url_end_at(line, 0, false, sentinel, next_line_starts_with_url_chars, in_hostname, last_hostname_char_pos);
-        if (!new_x && !line_startswith_url_chars(line, in_hostname)) break;
-        *y += 1; *x = new_x;
+        index_type new_x = line_url_end_at(line, 0, false, sentinel, next_line_starts_with_url_chars, in_hostname, last_hostname_char_pos, screen->lc);
+        if (!new_x && !line_startswith_url_chars(line, in_hostname, screen->lc)) break;
+        *y += scale; *x = new_x;
     }
     if (sentinel && *x == 0 && *y > orig_y) {
         line = screen_visual_line(screen, *y);
-        if (line && line->cpu_cells[0].ch == sentinel) {
-            *y -= 1; *x = line->xnum - 1;
+        if (line && cell_is_char(line->cpu_cells, sentinel)) {
+            *y -= scale;
+            *x = line->xnum - 1;
+            if (line->cpu_cells[*x].is_multicell) *x -= line->cpu_cells[*x].x;
         }
     }
-}
-
-static char_type
-get_url_sentinel(Line *line, index_type url_start) {
-    char_type before = 0, sentinel;
-    if (url_start > 0 && url_start < line->xnum) before = line->cpu_cells[url_start - 1].ch;
-    switch(before) {
-        case '"':
-        case '\'':
-        case '*':
-            sentinel = before; break;
-        case '(':
-            sentinel = ')'; break;
-        case '[':
-            sentinel = ']'; break;
-        case '{':
-            sentinel = '}'; break;
-        case '<':
-            sentinel = '>'; break;
-        default:
-            sentinel = 0; break;
-    }
-    return sentinel;
 }
 
 int
@@ -3257,37 +3801,39 @@ screen_detect_url(Screen *screen, unsigned int x, unsigned int y) {
     index_type url_start, url_end = 0;
     Line *line = screen_visual_line(screen, y);
     if (!line || x >= screen->columns) return 0;
+    if (line->cpu_cells[x].is_multicell && line->cpu_cells[x].scale > 1 && line->cpu_cells[x].y) {
+        if (line->cpu_cells[x].y > y) return 0;
+        y -= line->cpu_cells[x].y;
+        line = screen_visual_line(screen, y);
+    }
+    if (line->cpu_cells[x].is_multicell && line->cpu_cells[x].x) x = x > line->cpu_cells[x].x ? x - line->cpu_cells[x].x : 0;
     hyperlink_id_type hid;
     if ((hid = line->cpu_cells[x].hyperlink_id)) {
         screen_mark_hyperlink(screen, x, y);
         return hid;
     }
     char_type sentinel = 0;
-    bool newlines_allowed = !is_excluded_from_url('\n');
+    const bool newlines_allowed = !is_excluded_from_url('\n');
     index_type last_hostname_char_pos = screen->columns;
-    if (line) {
-        url_start = line_url_start_at(line, x);
-        if (url_start < line->xnum) {
-            bool next_line_starts_with_url_chars = false;
-            if (y < screen->lines - 1) {
-                line = screen_visual_line(screen, y+1);
-                next_line_starts_with_url_chars = line_startswith_url_chars(line, last_hostname_char_pos >= line->xnum);
-                if (next_line_starts_with_url_chars && !newlines_allowed && !line->attrs.is_continued) next_line_starts_with_url_chars = false;
-                line = screen_visual_line(screen, y);
-            }
-            sentinel = get_url_sentinel(line, url_start);
-            index_type slash_count = 0;
-            for (index_type i = url_start; i < line->xnum; i++) {
-                const char_type ch = line->cpu_cells[i].ch;
-                if (ch == '/' && ++slash_count > 2) { last_hostname_char_pos = i - 1; break; }
-            }
-            url_end = line_url_end_at(line, x, true, sentinel, next_line_starts_with_url_chars, x <= last_hostname_char_pos, last_hostname_char_pos);
+    url_start = line_url_start_at(line, x, screen->lc);
+    Line scratch = {.xnum=line->xnum, .text_cache=line->text_cache};
+    index_type scale = 1;
+    if (url_start < line->xnum) {
+        scale = cell_scale(line->cpu_cells + url_start);
+        bool next_line_starts_with_url_chars = false;
+        if (y + scale < screen->lines) {
+            visual_line(screen, y + scale, &scratch);
+            next_line_starts_with_url_chars = line_startswith_url_chars(&scratch, last_hostname_char_pos >= line->xnum, screen->lc);
+            if (next_line_starts_with_url_chars && !newlines_allowed && !visual_line_is_continued(screen, y + scale)) next_line_starts_with_url_chars = false;
         }
-        has_url = url_end > url_start;
+        sentinel = get_url_sentinel(line, url_start);
+        last_hostname_char_pos = get_last_hostname_char_pos(line, url_start);
+        url_end = line_url_end_at(line, x, true, sentinel, next_line_starts_with_url_chars, x <= last_hostname_char_pos, last_hostname_char_pos, screen->lc);
     }
+    has_url = url_end > url_start;
     if (has_url) {
         index_type y_extended = y;
-        extend_url(screen, line, &url_end, &y_extended, sentinel, newlines_allowed, last_hostname_char_pos);
+        extend_url(screen, line, &url_end, &y_extended, sentinel, newlines_allowed, last_hostname_char_pos, scale);
         screen_mark_url(screen, url_start, y, url_end, y_extended);
     } else {
         screen_mark_url(screen, 0, 0, 0, 0);
@@ -3363,10 +3909,13 @@ screen_draw_overlay_line(Screen *self) {
     self->cursor->y = self->overlay_line.ynum;
     self->overlay_line.xnum = 0;
     if (xstart > 0) {
-        // When the cursor is on the second cell of a full-width character for whatever reason,
-        // make sure the first character in the overlay is visible.
-        GPUCell *g = self->linebuf->line->gpu_cells + (xstart - 1);
-        if (g->attrs.width > 1) line_set_char(self->linebuf->line, xstart - 1, 0, 0, NULL, 0);
+        // remove any multicell characters temporarily that intersect the left boundary,
+        // the characters are not actually removed, just deleted on this line
+        CPUCell *c = self->linebuf->line->cpu_cells + xstart;
+        while (c->is_multicell && c->x && c < self->linebuf->line->cpu_cells + self->columns) {
+            c->is_multicell = false; c->ch_or_idx = ' '; c->ch_is_idx = false;
+            c++;
+        }
     }
     index_type before;
     const int kind = PyUnicode_KIND(self->overlay_line.overlay_text);
@@ -3385,9 +3934,17 @@ screen_draw_overlay_line(Screen *self) {
                 len = len > columns_exceeded ? len - columns_exceeded : 0;
                 columns_exceeded = 0;
                 if (len > 0) {
-                    // When the last character is full width and only half moved out, make sure the next character is visible.
-                    GPUCell *g = self->linebuf->line->gpu_cells + (len - 1);
-                    if (g->attrs.width > 1) line_set_char(self->linebuf->line, len - 1, 0, 0, NULL, 0);
+                    // When the last character is a split multicell, make sure the next character is visible.
+                    CPUCell *c = self->linebuf->line->cpu_cells + len - 1;
+                    if (c->is_multicell) {
+                        if (c->x < mcd_x_limit(c) - 1) {
+                            do {
+                                c->is_multicell = false; c->ch_is_idx = false; c->ch_or_idx = ' ';
+                                if (!c->x) break;
+                                c--;
+                            } while(c->is_multicell && c >= self->linebuf->line->cpu_cells);
+                        }
+                    }
                 }
             }
             self->cursor->x = len;
@@ -3429,7 +3986,7 @@ render_overlay_line(Screen *self, Line *line, FONTS_DATA_HANDLE fonts_data) {
 #define ol self->overlay_line
     line_save_cells(line, 0, line->xnum, ol.original_line.gpu_cells, ol.original_line.cpu_cells);
     screen_draw_overlay_line(self);
-    render_line(fonts_data, line, ol.ynum, self->cursor, self->disable_ligatures);
+    render_line(fonts_data, line, ol.ynum, self->cursor, self->disable_ligatures, self->lc);
     line_save_cells(line, 0, line->xnum, ol.gpu_cells, ol.cpu_cells);
     line_reset_cells(line, 0, line->xnum, ol.original_line.gpu_cells, ol.original_line.cpu_cells);
     ol.is_dirty = false;
@@ -3467,8 +4024,8 @@ has_selection(Screen *self, PyObject *a UNUSED) {
 }
 
 static PyObject*
-hyperlinks_as_list(Screen *self, PyObject *args UNUSED) {
-    return screen_hyperlinks_as_list(self);
+hyperlinks_as_set(Screen *self, PyObject *args UNUSED) {
+    return screen_hyperlinks_as_set(self);
 }
 
 static PyObject*
@@ -3540,10 +4097,10 @@ find_cmd_output(Screen *self, OutputOffset *oo, index_type start_screen_y, unsig
             found_prompt = true;
             // change direction to downwards to find command output
             direction = 1;
-        } else if (line && line->attrs.prompt_kind == OUTPUT_START && !line->attrs.is_continued) {
+        } else if (line && line->attrs.prompt_kind == OUTPUT_START && !range_line_is_continued(self, y1)) {
             found_output = true; start = y1;
             found_prompt = true;
-            // keep finding the first output start upwards
+            direction = 1;
         }
         y1--; y2++;
     }
@@ -3554,24 +4111,24 @@ find_cmd_output(Screen *self, OutputOffset *oo, index_type start_screen_y, unsig
         // find upwards: find prompt after the output, and the first output
         while (y1 >= upward_limit) {
             line = checked_range_line(self, y1);
-            if (line && line->attrs.prompt_kind == PROMPT_START && !line->attrs.is_continued) {
+            if (line && line->attrs.prompt_kind == PROMPT_START && !range_line_is_continued(self, y1)) {
                 if (direction == 0) {
-                    // find around: stop at prompt start
-                    start = y1 + 1;
+                    found_prompt = true;
                     break;
                 }
                 found_next_prompt = true; end = y1;
-            } else if (line && line->attrs.prompt_kind == OUTPUT_START && !line->attrs.is_continued) {
-                start = y1;
+            } else if (line && line->attrs.prompt_kind == OUTPUT_START && !range_line_is_continued(self, y1)) {
+                found_output = true; start = y1;
+                found_prompt = true;
                 break;
             }
             y1--;
         }
         if (y1 < upward_limit) {
             oo->reached_upper_limit = true;
-            start = upward_limit;
+            found_output = direction != 0; start = upward_limit;
+            found_prompt = direction != 0;
         }
-        found_output = true; found_prompt = true;
     }
 
     // find downwards
@@ -3580,13 +4137,24 @@ find_cmd_output(Screen *self, OutputOffset *oo, index_type start_screen_y, unsig
             if (on_screen_only && !found_output && y2 > screen_limit) break;
             line = checked_range_line(self, y2);
             if (line && line->attrs.prompt_kind == PROMPT_START) {
-                if (!found_prompt) found_prompt = true;
-                else if (found_output && !found_next_prompt) {
+                if (!found_prompt) {
+                    if (direction == 0) {
+                        found_next_prompt = true; end = y2;
+                        break;
+                    }
+                    found_prompt = true;
+                } else if (found_prompt && !found_output) {
+                    // skip fetching wrapped prompt lines
+                    while (range_line_is_continued(self, y2)) {
+                        y2++;
+                    }
+                } else if (found_output && !found_next_prompt) {
                     found_next_prompt = true; end = y2;
                     break;
                 }
-            } else if (line && line->attrs.prompt_kind == OUTPUT_START && found_prompt && !found_output) {
+            } else if (line && line->attrs.prompt_kind == OUTPUT_START && !found_output) {
                 found_output = true; start = y2;
+                if (!found_prompt) found_prompt = true;
             }
             y2++;
         }
@@ -3632,7 +4200,7 @@ cmd_output(Screen *self, PyObject *args) {
             bool reached_upper_limit = false;
             while (!found && !reached_upper_limit) {
                 line = checked_range_line(self, y);
-                if (!line || (line->attrs.prompt_kind == OUTPUT_START && !line->attrs.is_continued)) {
+                if (!line || (line->attrs.prompt_kind == OUTPUT_START && !range_line_is_continued(self, y))) {
                     int start = line ? y : y + 1; reached_upper_limit = !line;
                     int y2 = start; unsigned int num_lines = 0;
                     bool found_content = false;
@@ -3721,7 +4289,7 @@ screen_truncate_point_for_length(PyObject UNUSED *self, PyObject *args) {
                 prev_width = 2;
             } else prev_width = 0;
         } else {
-            int w = wcwidth_std(ch);
+            int w = wcwidth_std(char_props_for(ch));
             switch(w) {
                 case -1:
                 case 0:
@@ -3757,7 +4325,7 @@ screen_visual_line(Screen *self, index_type y) {
 }
 
 static PyObject*
-visual_line(Screen *self, PyObject *args) {
+pyvisual_line(Screen *self, PyObject *args) {
     // The line corresponding to the yth visual line, taking into account scrolling
     unsigned int y;
     if (!PyArg_ParseTuple(args, "I", &y)) return NULL;
@@ -3853,6 +4421,8 @@ WRAP0(clear_scrollback)
 
 MODE_GETSET(in_bracketed_paste_mode, BRACKETED_PASTE)
 MODE_GETSET(focus_tracking_enabled, FOCUS_TRACKING)
+MODE_GETSET(color_preference_notification, COLOR_PREFERENCE_NOTIFICATION)
+MODE_GETSET(in_band_resize_notification, INBAND_RESIZE_NOTIFICATION)
 MODE_GETSET(auto_repeat_enabled, DECARM)
 MODE_GETSET(cursor_visible, DECTCEM)
 MODE_GETSET(cursor_key_mode, DECCKM)
@@ -4014,14 +4584,18 @@ text_for_marked_url(Screen *self, PyObject *args) {
     return text_for_selections(self, &self->url_ranges, ansi, strip_trailing_whitespace);
 }
 
+static bool
+cell_is_blank(const CPUCell *c) {
+    return !cell_has_text(c) || cell_is_char(c, ' ');
+}
 
 bool
 screen_selection_range_for_line(Screen *self, index_type y, index_type *start, index_type *end) {
     if (y >= self->lines) { return false; }
     Line *line = visual_line_(self, y);
     index_type xlimit = line->xnum, xstart = 0;
-    while (xlimit > 0 && CHAR_IS_BLANK(line->cpu_cells[xlimit - 1].ch)) xlimit--;
-    while (xstart < xlimit && CHAR_IS_BLANK(line->cpu_cells[xstart].ch)) xstart++;
+    while (xlimit > 0 && cell_is_blank(line->cpu_cells + xlimit - 1)) xlimit--;
+    while (xstart < xlimit && cell_is_blank(line->cpu_cells + xstart)) xstart++;
     *start = xstart; *end = xlimit > 0 ? xlimit - 1 : 0;
     return true;
 }
@@ -4046,11 +4620,10 @@ is_opt_word_char(char_type ch, bool forward) {
 
 static bool
 is_char_ok_for_word_extension(Line* line, index_type x, bool forward) {
-    char_type ch = line->cpu_cells[x].ch;
-    if (is_word_char(ch) || is_opt_word_char(ch, forward)) return true;
+    char_type ch = cell_first_char(line->cpu_cells + x, line->text_cache);
+    if (char_props_for(ch).is_word_char || is_opt_word_char(ch, forward)) return true;
     // pass : from :// so that common URLs are matched
-    if (ch == ':' && x + 2 < line->xnum && line->cpu_cells[x+1].ch == '/' && line->cpu_cells[x+2].ch == '/') return true;
-    return false;
+    return ch == ':' && x + 2 < line->xnum && cell_is_char(line->cpu_cells + x + 1, '/') && cell_is_char(line->cpu_cells + x + 2,  '/');
 }
 
 bool
@@ -4069,7 +4642,7 @@ screen_selection_range_for_word(Screen *self, const index_type x, const index_ty
     start = x; end = x;
     while(true) {
         while(start > 0 && is_ok(start - 1, false)) start--;
-        if (start > 0 || !line->attrs.is_continued || *y1 == 0) break;
+        if (start > 0 || !visual_line_is_continued(self, y) || *y1 == 0) break;
         line = visual_line_(self, *y1 - 1);
         if (!is_ok(self->columns - 1, false)) break;
         (*y1)--; start = self->columns - 1;
@@ -4079,7 +4652,7 @@ screen_selection_range_for_word(Screen *self, const index_type x, const index_ty
         while(end < self->columns - 1 && is_ok(end + 1, true)) end++;
         if (end < self->columns - 1 || *y2 >= self->lines - 1) break;
         line = visual_line_(self, *y2 + 1);
-        if (!line->attrs.is_continued || !is_ok(0, true)) break;
+        if (!visual_line_is_continued(self, *y2 + 1) || !is_ok(0, true)) break;
         (*y2)++; end = 0;
     }
     *s = start; *e = end;
@@ -4133,10 +4706,18 @@ scroll_to_prompt(Screen *self, PyObject *args) {
     Py_RETURN_FALSE;
 }
 
+static PyObject*
+set_last_visited_prompt(Screen *self, PyObject *args) {
+    index_type visual_y = 0;
+    if (!PyArg_ParseTuple(args, "|I", &visual_y)) return NULL;
+    if (screen_set_last_visited_prompt(self, visual_y)) { Py_RETURN_TRUE; }
+    Py_RETURN_FALSE;
+}
 
 bool
 screen_is_selection_dirty(Screen *self) {
     IterationData q;
+    if (self->paused_rendering.expires_at) return false;
     if (self->scrolled_by != self->last_rendered.scrolled_by) return true;
     if (self->selections.last_rendered_count != self->selections.count || self->url_ranges.last_rendered_count != self->url_ranges.count) return true;
     for (size_t i = 0; i < self->selections.count; i++) {
@@ -4188,12 +4769,18 @@ screen_mark_url(Screen *self, index_type start_x, index_type start_y, index_type
 }
 
 static bool
-mark_hyperlinks_in_line(Screen *self, Line *line, hyperlink_id_type id, index_type y) {
+mark_hyperlinks_in_line(Screen *self, Line *line, hyperlink_id_type id, index_type y, bool *found_nonzero_multiline) {
     index_type start = 0;
     bool found = false;
     bool in_range = false;
+    *found_nonzero_multiline = false;
     for (index_type x = 0; x < line->xnum; x++) {
         bool has_hyperlink = line->cpu_cells[x].hyperlink_id == id;
+        bool is_nonzero_multiline = line->cpu_cells[x].is_multicell && line->cpu_cells[x].y > 0;
+        if (has_hyperlink && is_nonzero_multiline) {
+            has_hyperlink = false;
+            *found_nonzero_multiline = true;
+        }
         if (in_range) {
             if (!has_hyperlink) {
                 add_url_range(self, start, y, x - 1, y, true);
@@ -4231,8 +4818,9 @@ screen_mark_hyperlink(Screen *self, index_type x, index_type y) {
     hyperlink_id_type id = line->cpu_cells[x].hyperlink_id;
     if (!id) return 0;
     index_type ypos = y, last_marked_line = y;
+    bool found_nonzero_multiline;
     do {
-        if (mark_hyperlinks_in_line(self, line, id, ypos)) last_marked_line = ypos;
+        if (mark_hyperlinks_in_line(self, line, id, ypos, &found_nonzero_multiline) || found_nonzero_multiline) last_marked_line = ypos;
         if (ypos == 0) break;
         ypos--;
         line = screen_visual_line(self, ypos);
@@ -4240,7 +4828,7 @@ screen_mark_hyperlink(Screen *self, index_type x, index_type y) {
     ypos = y + 1; last_marked_line = y;
     while (ypos < self->lines - 1 && ypos - last_marked_line < 5) {
         line = screen_visual_line(self, ypos);
-        if (mark_hyperlinks_in_line(self, line, id, ypos)) last_marked_line = ypos;
+        if (mark_hyperlinks_in_line(self, line, id, ypos, &found_nonzero_multiline)) last_marked_line = ypos;
         ypos++;
     }
     if (self->url_ranges.count > 1) sort_ranges(self, &self->url_ranges);
@@ -4249,7 +4837,7 @@ screen_mark_hyperlink(Screen *self, index_type x, index_type y) {
 
 static index_type
 continue_line_upwards(Screen *self, index_type top_line, SelectionBoundary *start, SelectionBoundary *end) {
-    while (top_line > 0 && visual_line_(self, top_line)->attrs.is_continued) {
+    while (top_line > 0 && visual_line_is_continued(self, top_line)) {
         if (!screen_selection_range_for_line(self, top_line - 1, &start->x, &end->x)) break;
         top_line--;
     }
@@ -4258,18 +4846,35 @@ continue_line_upwards(Screen *self, index_type top_line, SelectionBoundary *star
 
 static index_type
 continue_line_downwards(Screen *self, index_type bottom_line, SelectionBoundary *start, SelectionBoundary *end) {
-    while (bottom_line < self->lines - 1 && visual_line_(self, bottom_line + 1)->attrs.is_continued) {
+    while (bottom_line + 1 < self->lines && visual_line_is_continued(self, bottom_line + 1)) {
         if (!screen_selection_range_for_line(self, bottom_line + 1, &start->x, &end->x)) break;
         bottom_line++;
     }
     return bottom_line;
 }
 
-void
-screen_update_selection(Screen *self, index_type x, index_type y, bool in_left_half_of_cell, SelectionUpdate upd) {
-    if (!self->selections.count) return;
-    self->selections.in_progress = !upd.ended;
-    Selection *s = self->selections.items;
+static int
+clamp_selection_input_to_multicell(Screen *self, const Selection *s, index_type x, index_type y, bool in_left_half_of_cell) {
+    int delta = 0;
+    int abs_y = y - self->scrolled_by, abs_start_y = s->start.y - s->start_scrolled_by;
+    if (abs_y == abs_start_y) return delta;
+    Line *line = checked_range_line(self, abs_start_y);
+    CPUCell *start, *current;
+    if (!line || s->start.x >= line->xnum || !(start = &line->cpu_cells[s->start.x])->is_multicell || start->scale < 2) return delta;
+    int abs_start_top = abs_start_y - start->y;
+    line = checked_range_line(self, abs_y);
+    if (x > s->start.x && in_left_half_of_cell) x--;
+    else if (x < s->start.x && !in_left_half_of_cell) x++;
+    if (!line || x >= line->xnum) return delta;
+    current = line->cpu_cells + x;
+    if (!current->is_multicell) return delta;
+    int abs_current_top = abs_y - current->y;
+    if (current->scale == start->scale && current->subscale_n == start->subscale_n && current->subscale_d == start->subscale_d && abs_current_top == abs_start_top) delta = abs_y - abs_start_y;
+    return delta;
+}
+
+static void
+do_update_selection(Screen *self, Selection *s, index_type x, index_type y, bool in_left_half_of_cell, SelectionUpdate upd) {
     s->input_current.x = x; s->input_current.y = y;
     s->input_current.in_left_half_of_cell = in_left_half_of_cell;
     SelectionBoundary start, end, *a = &s->start, *b = &s->end, abs_start, abs_end, abs_current_input;
@@ -4419,6 +5024,23 @@ screen_update_selection(Screen *self, index_type x, index_type y, bool in_left_h
     }
 }
 
+void
+screen_update_selection(Screen *self, index_type x, index_type y, bool in_left_half_of_cell, SelectionUpdate upd) {
+    if (!self->selections.count) return;
+    self->selections.in_progress = !upd.ended;
+    Selection *s = self->selections.items;
+    int delta = clamp_selection_input_to_multicell(self, s, x, y, in_left_half_of_cell);
+    index_type orig = self->scrolled_by;
+    if (delta) {
+        int new_y = y - delta;
+        if (new_y < 0) {
+            y = 0; self->scrolled_by += - new_y;
+        } else y = new_y;
+    }
+    do_update_selection(self, s, x, y, in_left_half_of_cell, upd);
+    self->scrolled_by = orig;
+}
+
 static PyObject*
 mark_as_dirty(Screen *self, PyObject *a UNUSED) {
     self->is_dirty = true;
@@ -4435,7 +5057,15 @@ reload_all_gpu_data(Screen *self, PyObject *a UNUSED) {
 static PyObject*
 current_char_width(Screen *self, PyObject *a UNUSED) {
 #define current_char_width_doc "The width of the character under the cursor"
-    return PyLong_FromUnsignedLong(screen_current_char_width(self));
+    unsigned long ans = 1;
+    if (self->cursor->x < self->columns && self->cursor->y < self->lines) {
+        const CPUCell *c = linebuf_cpu_cells_for_line(self->linebuf, self->cursor->y) + self->cursor->x;
+        if (c->is_multicell) {
+            if (c->x || c->y) ans = 0;
+            else ans = c->width;
+        }
+    }
+    return PyLong_FromUnsignedLong(ans);
 }
 
 static PyObject*
@@ -4481,15 +5111,15 @@ static void
 screen_mark_all(Screen *self) {
     for (index_type y = 0; y < self->main_linebuf->ynum; y++) {
         linebuf_init_line(self->main_linebuf, y);
-        mark_text_in_line(self->marker, self->main_linebuf->line);
+        mark_text_in_line(self->marker, self->main_linebuf->line, &self->as_ansi_buf);
     }
     for (index_type y = 0; y < self->alt_linebuf->ynum; y++) {
         linebuf_init_line(self->alt_linebuf, y);
-        mark_text_in_line(self->marker, self->alt_linebuf->line);
+        mark_text_in_line(self->marker, self->alt_linebuf->line, &self->as_ansi_buf);
     }
     for (index_type y = 0; y < self->historybuf->count; y++) {
         historybuf_init_line(self->historybuf, y, self->historybuf->line);
-        mark_text_in_line(self->marker, self->historybuf->line);
+        mark_text_in_line(self->marker, self->historybuf->line, &self->as_ansi_buf);
     }
     self->is_dirty = true;
 }
@@ -4551,7 +5181,7 @@ scroll_to_next_mark(Screen *self, PyObject *args) {
 
 static PyObject*
 marked_cells(Screen *self, PyObject *o UNUSED) {
-    PyObject *ans = PyList_New(0);
+    RAII_PyObject(ans, PyList_New(0));
     if (!ans) return ans;
     for (index_type y = 0; y < self->lines; y++) {
         linebuf_init_line(self->linebuf, y);
@@ -4559,14 +5189,13 @@ marked_cells(Screen *self, PyObject *o UNUSED) {
             GPUCell *gpu_cell = self->linebuf->line->gpu_cells + x;
             const unsigned int mark = gpu_cell->attrs.mark;
             if (mark) {
-                PyObject *t = Py_BuildValue("III", x, y, mark);
-                if (!t) { Py_DECREF(ans); return NULL; }
-                if (PyList_Append(ans, t) != 0) { Py_DECREF(t); Py_DECREF(ans); return NULL; }
-                Py_DECREF(t);
+                RAII_PyObject(t, Py_BuildValue("III", x, y, mark));
+                if (!t) { return NULL; }
+                if (PyList_Append(ans, t) != 0) return NULL;
             }
         }
     }
-    return ans;
+    return Py_NewRef(ans);
 }
 
 static PyObject*
@@ -4631,13 +5260,20 @@ WRAP2(cursor_position, 1, 1)
 #define COUNT_WRAP(name) WRAP1(name, 1)
 COUNT_WRAP(insert_lines)
 COUNT_WRAP(delete_lines)
-COUNT_WRAP(insert_characters)
 COUNT_WRAP(delete_characters)
 COUNT_WRAP(erase_characters)
 COUNT_WRAP(cursor_up1)
 COUNT_WRAP(cursor_down)
 COUNT_WRAP(cursor_down1)
 COUNT_WRAP(cursor_forward)
+
+static PyObject*
+py_insert_characters(Screen *self, PyObject *count_) {
+    if (!PyLong_Check(count_)) { PyErr_SetString(PyExc_TypeError, "count must be an integer"); return NULL; }
+    unsigned long count = PyLong_AsUnsignedLong(count_);
+    screen_insert_characters(self, count);
+    Py_RETURN_NONE;
+}
 
 static PyObject*
 screen_is_emoji_presentation_base(PyObject UNUSED *self, PyObject *code_) {
@@ -4694,40 +5330,42 @@ scroll_prompt_to_bottom(Screen *self, PyObject *args UNUSED) {
     Py_RETURN_NONE;
 }
 
-static PyObject*
-dump_lines_with_attrs(Screen *self, PyObject *accum) {
-    int y = (self->linebuf == self->main_linebuf) ? -self->historybuf->count : 0;
-    PyObject *t;
-    while (y < (int)self->lines) {
-        Line *line = range_line_(self, y);
-        t = PyUnicode_FromFormat("\x1b[31m%d: \x1b[39m", y++);
-        if (t) {
-            PyObject_CallFunctionObjArgs(accum, t, NULL);
-            Py_DECREF(t);
-        }
-        switch (line->attrs.prompt_kind) {
-            case UNKNOWN_PROMPT_KIND:
-                break;
-            case PROMPT_START:
-                PyObject_CallFunction(accum, "s", "\x1b[32mprompt \x1b[39m");
-                break;
-            case SECONDARY_PROMPT:
-                PyObject_CallFunction(accum, "s", "\x1b[32msecondary_prompt \x1b[39m");
-                break;
-            case OUTPUT_START:
-                PyObject_CallFunction(accum, "s", "\x1b[33moutput \x1b[39m");
-                break;
-        }
-        if (line->attrs.is_continued) PyObject_CallFunction(accum, "s", "continued ");
-        if (line->attrs.has_dirty_text) PyObject_CallFunction(accum, "s", "dirty ");
-        PyObject_CallFunction(accum, "s", "\n");
-        t = line_as_unicode(line, false);
-        if (t) {
-            PyObject_CallFunctionObjArgs(accum, t, NULL);
-            Py_DECREF(t);
-        }
-        PyObject_CallFunction(accum, "s", "\n");
+static void
+dump_line_with_attrs(Screen *self, int y, PyObject *accum) {
+    Line *line = range_line_(self, y);
+    RAII_PyObject(u, PyUnicode_FromFormat("\x1b[31m%d: \x1b[39m", y++));
+    if (!u) return;
+    RAII_PyObject(r1, PyObject_CallOneArg(accum, u));
+    if (!r1) return;
+#define call_string(s) { RAII_PyObject(ret, PyObject_CallFunction(accum, "s", s)); if (!ret) return; }
+    switch (line->attrs.prompt_kind) {
+        case UNKNOWN_PROMPT_KIND: break;
+        case PROMPT_START: call_string("\x1b[32mprompt \x1b[39m"); break;
+        case SECONDARY_PROMPT: call_string("\x1b[32msecondary_prompt \x1b[39m"); break;
+        case OUTPUT_START: call_string("\x1b[33moutput \x1b[39m"); break;
     }
+    if (range_line_is_continued(self, y)) call_string("continued ");
+    if (line->attrs.has_dirty_text) call_string("dirty ");
+    call_string("\n");
+    RAII_PyObject(t, line_as_unicode(line, false, &self->as_ansi_buf)); if (!t) return;
+    RAII_PyObject(r2, PyObject_CallOneArg(accum, t)); if (!r2) return;
+    call_string("\n");
+#undef call_string
+}
+
+static PyObject*
+dump_lines_with_attrs(Screen *self, PyObject *args) {
+    PyObject *accum; int which_screen = -1;
+    if (!PyArg_ParseTuple(args, "O|i", &accum, &which_screen)) return NULL;
+    LineBuf *orig = self->linebuf;
+    switch(which_screen) {
+        case 0: self->linebuf = self->main_linebuf; break;
+        case 1: self->linebuf = self->alt_linebuf; break;
+    }
+    int y = (self->linebuf == self->main_linebuf) ? -self->historybuf->count : 0;
+    while (y < (int)self->lines && !PyErr_Occurred()) dump_line_with_attrs(self, y++, accum);
+    self->linebuf = orig;
+    if (PyErr_Occurred()) return NULL;
     Py_RETURN_NONE;
 }
 
@@ -4743,6 +5381,14 @@ line_edge_colors(Screen *self, PyObject *a UNUSED) {
     color_type left, right;
     if (!get_line_edge_colors(self, &left, &right)) { PyErr_SetString(PyExc_IndexError, "Line number out of range"); return NULL; }
     return Py_BuildValue("kk", (unsigned long)left, (unsigned long)right);
+}
+
+static PyObject*
+current_selections(Screen *self, PyObject *a UNUSED) {
+    PyObject *ans = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)self->lines * self->columns);
+    if (!ans) return NULL;
+    screen_apply_selection(self, PyBytes_AS_STRING(ans), PyBytes_GET_SIZE(ans));
+    return ans;
 }
 
 WRAP0(update_only_line_graphics_data)
@@ -4777,15 +5423,80 @@ test_parse_written_data(Screen *screen, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+static PyObject*
+multicell_data_as_dict(CPUCell mcd) {
+    return Py_BuildValue("{sI sI sI sI sO sI sI}",
+            "scale", (unsigned int)mcd.scale, "width", (unsigned int)mcd.width,
+            "subscale_n", (unsigned int)mcd.subscale_n, "subscale_d", (unsigned int)mcd.subscale_d,
+            "natural_width", mcd.natural_width ? Py_True : Py_False, "vertical_align", mcd.valign, "horizontal_align", mcd.halign);
+}
+
+static PyObject*
+cpu_cell_as_dict(CPUCell *c, TextCache *tc, ListOfChars *lc, HYPERLINK_POOL_HANDLE h) {
+    text_in_cell(c, tc, lc);
+    RAII_PyObject(mcd, c->is_multicell ? multicell_data_as_dict(*c) : Py_NewRef(Py_None));
+    if ((c->is_multicell && (c->x + c->y)) || (lc->count == 1 && lc->chars[0] == 0)) lc->count = 0;
+    RAII_PyObject(text, PyUnicode_FromKindAndData(PyUnicode_4BYTE_KIND, lc->chars, lc->count));
+    const char *url = c->hyperlink_id ? get_hyperlink_for_id(h, c->hyperlink_id, false) : NULL;
+    RAII_PyObject(hyperlink, url ? PyUnicode_FromString(url) : Py_NewRef(Py_None));
+    return Py_BuildValue("{sO sO sI sI sO sO}",
+        "text", text, "hyperlink", hyperlink, "x", (unsigned int)c->x, "y", (unsigned int)c->y,
+        "mcd", mcd, "next_char_was_wrapped", c->next_char_was_wrapped ? Py_True : Py_False
+    );
+}
+
+static PyObject*
+cpu_cells(Screen *self, PyObject *args) {
+    int y, x = -1;
+    if (!PyArg_ParseTuple(args, "i|i", &y, &x)) return NULL;
+    if (y >= (int)self->lines) { PyErr_SetString(PyExc_IndexError, "y out of bounds"); return NULL; }
+    CPUCell *cells;
+    if (y >= 0) cells = linebuf_cpu_cells_for_line(self->linebuf, y);
+    else {
+        Line *l = self->linebuf == self->main_linebuf ? checked_range_line(self, y) : NULL;
+        if (!l) { PyErr_SetString(PyExc_IndexError, "y out of bounds"); return NULL; }
+        cells = l->cpu_cells;
+    }
+    if (x > -1) {
+        if (x >= (int)self->columns) { PyErr_SetString(PyExc_IndexError, "x out of bounds"); return NULL; }
+        return cpu_cell_as_dict(cells + x, self->text_cache, self->lc, self->hyperlink_pool);
+    }
+    index_type start_x = 0, x_limit = self->columns;
+    RAII_PyObject(ans, PyTuple_New(x_limit - start_x));
+    if (ans) {
+        for (index_type x = start_x; x < x_limit; x++) {
+            PyObject *d = cpu_cell_as_dict(cells + x, self->text_cache, self->lc, self->hyperlink_pool);
+            if (!d) return NULL;
+            PyTuple_SET_ITEM(ans, x, d);
+        }
+    }
+    return Py_NewRef(ans);
+}
+
+static PyObject*
+test_ch_and_idx(PyObject *self UNUSED, PyObject *val) {
+    CPUCell c = {0};
+    if (PyLong_Check(val)) {
+        unsigned long x = PyLong_AsUnsignedLong(val);
+        c.ch_and_idx = x;
+    } else if (PyTuple_Check(val)) {
+        c.ch_is_idx = PyLong_AsUnsignedLong(PyTuple_GET_ITEM(val, 0));
+        c.ch_or_idx = PyLong_AsUnsignedLong(PyTuple_GET_ITEM(val, 1));
+    }
+    unsigned long is_idx = c.ch_is_idx, idx = c.ch_or_idx, ca = c.ch_and_idx;
+    return Py_BuildValue("kkk", is_idx, idx, ca);
+}
+
 static PyMethodDef methods[] = {
     METHODB(test_create_write_buffer, METH_NOARGS),
     METHODB(test_commit_write_buffer, METH_VARARGS),
     METHODB(test_parse_written_data, METH_VARARGS),
     MND(line_edge_colors, METH_NOARGS)
     MND(line, METH_O)
-    MND(dump_lines_with_attrs, METH_O)
+    MND(dump_lines_with_attrs, METH_VARARGS)
+    MND(cpu_cells, METH_VARARGS)
     MND(cursor_at_prompt, METH_NOARGS)
-    MND(visual_line, METH_VARARGS)
+    {"visual_line", (PyCFunction)pyvisual_line, METH_VARARGS, ""},
     MND(current_url_text, METH_NOARGS)
     MND(draw, METH_O)
     MND(apply_sgr, METH_O)
@@ -4802,7 +5513,7 @@ static PyMethodDef methods[] = {
     MND(erase_in_display, METH_VARARGS)
     MND(clear_scrollback, METH_NOARGS)
     MND(scroll_until_cursor_prompt, METH_VARARGS)
-    MND(hyperlinks_as_list, METH_NOARGS)
+    MND(hyperlinks_as_set, METH_NOARGS)
     MND(garbage_collect_hyperlink_pool, METH_NOARGS)
     MND(hyperlink_for_id, METH_O)
     MND(reverse_scroll, METH_VARARGS)
@@ -4810,7 +5521,7 @@ static PyMethodDef methods[] = {
     METHOD(current_char_width, METH_NOARGS)
     MND(insert_lines, METH_VARARGS)
     MND(delete_lines, METH_VARARGS)
-    MND(insert_characters, METH_VARARGS)
+    {"insert_characters", (PyCFunction)py_insert_characters, METH_O, ""},
     MND(delete_characters, METH_VARARGS)
     MND(erase_characters, METH_VARARGS)
     MND(current_pointer_shape, METH_NOARGS)
@@ -4850,6 +5561,7 @@ static PyMethodDef methods[] = {
     MND(is_rectangle_select, METH_NOARGS)
     MND(scroll, METH_VARARGS)
     MND(scroll_to_prompt, METH_VARARGS)
+    MND(set_last_visited_prompt, METH_VARARGS)
     MND(send_escape_code_to_child, METH_VARARGS)
     MND(pause_rendering, METH_VARARGS)
     MND(hyperlink_at, METH_VARARGS)
@@ -4866,6 +5578,7 @@ static PyMethodDef methods[] = {
     MND(scroll_to_next_mark, METH_VARARGS)
     MND(update_only_line_graphics_data, METH_NOARGS)
     MND(bell, METH_NOARGS)
+    MND(current_selections, METH_NOARGS)
     {"select_graphic_rendition", (PyCFunction)_select_graphic_rendition, METH_VARARGS, ""},
 
     {NULL}  /* Sentinel */
@@ -4873,8 +5586,10 @@ static PyMethodDef methods[] = {
 
 static PyGetSetDef getsetters[] = {
     GETSET(in_bracketed_paste_mode)
+    GETSET(color_preference_notification)
     GETSET(auto_repeat_enabled)
     GETSET(focus_tracking_enabled)
+    GETSET(in_band_resize_notification)
     GETSET(cursor_visible)
     GETSET(cursor_key_mode)
     GETSET(disable_ligatures)
@@ -4925,6 +5640,7 @@ PyTypeObject Screen_Type = {
 static PyMethodDef module_methods[] = {
     {"is_emoji_presentation_base", (PyCFunction)screen_is_emoji_presentation_base, METH_O, ""},
     {"truncate_point_for_length", (PyCFunction)screen_truncate_point_for_length, METH_VARARGS, ""},
+    {"test_ch_and_idx", test_ch_and_idx, METH_O, ""},
     {NULL}  /* Sentinel */
 };
 

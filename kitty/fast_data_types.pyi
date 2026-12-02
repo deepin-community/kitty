@@ -1,23 +1,30 @@
 import termios
-from ctypes import Array, c_ubyte
-from typing import Any, Callable, Dict, Iterator, List, NewType, Optional, Tuple, TypedDict, Union, overload
+from typing import Any, Callable, Dict, Iterator, List, Literal, NewType, Optional, Tuple, TypedDict, Union, overload
 
 from kitty.boss import Boss
-from kitty.fonts import FontFeature
+from kitty.fonts import VariableData
 from kitty.fonts.render import FontObject
 from kitty.marks import MarkerFunc
+from kitty.notifications import MacOSNotificationCategory
 from kitty.options.types import Options
 from kitty.types import LayerShellConfig, SignalInfo
-from kitty.typing import EdgeLiteral
+from kitty.typing import EdgeLiteral, NotRequired, ReadableBuffer, WriteableBuffer
 
 # Constants {{{
+SCALE_BITS: int
+WIDTH_BITS: int
+SUBSCALE_BITS: int
 GLFW_LAYER_SHELL_NONE: int
 GLFW_LAYER_SHELL_PANEL: int
+GLFW_LAYER_SHELL_TOP: int
+GLFW_LAYER_SHELL_OVERLAY: int
 GLFW_LAYER_SHELL_BACKGROUND: int
 GLFW_EDGE_TOP: int
 GLFW_EDGE_BOTTOM: int
 GLFW_EDGE_LEFT: int
 GLFW_EDGE_RIGHT: int
+GLFW_EDGE_CENTER: int
+GLFW_EDGE_NONE: int
 GLFW_FOCUS_NOT_ALLOWED: int
 GLFW_FOCUS_EXCLUSIVE: int
 GLFW_FOCUS_ON_DEMAND: int
@@ -255,6 +262,7 @@ GLFW_RELEASE: int
 GLFW_REPEAT: int
 CURSOR_BEAM: int
 CURSOR_BLOCK: int
+CURSOR_HOLLOW: int
 NO_CURSOR_SHAPE: int
 CURSOR_UNDERLINE: int
 DECAWM: int
@@ -271,7 +279,6 @@ GRAPHICS_PROGRAM: int
 MARK: int
 MARK_MASK: int
 DECORATION_MASK: int
-NUM_UNDERLINE_STYLES: int
 FILE_TRANSFER_CODE: int
 ESC_CSI: int
 ESC_OSC: int
@@ -288,10 +295,13 @@ FC_MONO: int = 100
 FC_DUAL: int
 FC_WEIGHT_REGULAR: int
 FC_WEIGHT_BOLD: int
+FC_WEIGHT_SEMIBOLD: int
+FC_WEIGHT_MEDIUM: int
 FC_WIDTH_NORMAL: int
 FC_SLANT_ROMAN: int
 FC_SLANT_ITALIC: int
 BORDERS_PROGRAM: int
+TRAIL_PROGRAM: int
 PRESS: int
 RELEASE: int
 DRAG: int
@@ -300,6 +310,9 @@ WINDOW_NORMAL: int = 0
 WINDOW_FULLSCREEN: int
 WINDOW_MAXIMIZED: int
 WINDOW_MINIMIZED: int
+TEXT_SIZE_CODE: int
+TOP_EDGE: int
+BOTTOM_EDGE: int
 # }}}
 
 
@@ -373,6 +386,7 @@ def default_color_table() -> Tuple[int, ...]:
 
 
 class FontConfigPattern(TypedDict):
+    descriptor_type: Literal['fontconfig']
     path: str
     index: int
     family: str
@@ -391,12 +405,16 @@ class FontConfigPattern(TypedDict):
     scalable: bool
     outline: bool
     color: bool
+    variable: bool
+    named_instance: bool
+
+    # The following two are used by C code to get a face from the pattern
+    named_style: NotRequired[int]
+    axes: NotRequired[Tuple[float, ...]]
+    features: NotRequired[Tuple[ParsedFontFeature, ...]]
 
 
-def fc_list(
-    spacing: int = -1,
-    allow_bitmapped_fonts: bool = False
-) -> Tuple[FontConfigPattern, ...]:
+def fc_list(spacing: int = -1, allow_bitmapped_fonts: bool = False, only_variable: bool = False) -> Tuple[FontConfigPattern, ...]:
     pass
 
 
@@ -418,9 +436,38 @@ def fc_match_postscript_name(
     pass
 
 
+def add_font_file(path: str) -> bool: ...
+def set_builtin_nerd_font(path: str) -> Union[CoreTextFont, FontConfigPattern]: ...
+
+
+class FeatureData(TypedDict):
+    name: NotRequired[str]
+    tooltip: NotRequired[str]
+    sample: NotRequired[str]
+    params: NotRequired[Tuple[str, ...]]
+
+
+class Face:
+    path: Optional[str]
+    def __init__(self, descriptor: Optional[FontConfigPattern] = None, path: str = '', index: int = 0): ...
+    def get_variable_data(self) -> VariableData: ...
+    def identify_for_debug(self) -> str: ...
+    def postscript_name(self) -> str: ...
+    def set_size(self, sz_in_pts: float, dpi_x: float, dpi_y: float) -> None: ...
+    def render_sample_text(
+        self, text: str, width: int, height: int, fg_color: int = 0xffffff
+    ) -> tuple[bytes, int, int]: ...
+    def render_codepoint(self, cp: int, fg_color: int = 0xffffff) -> tuple[bytes, int, int]: ...
+    def get_variation(self) -> Optional[Dict[str, float]]: ...
+    def get_features(self) -> Dict[str, Optional[FeatureData]]: ...
+    def applied_features(self) -> Dict[str, str]: ...
+
+
 class CoreTextFont(TypedDict):
+    descriptor_type: Literal['core_text']
     path: str
     postscript_name: str
+    display_name: str
     family: str
     style: str
     bold: bool
@@ -429,13 +476,39 @@ class CoreTextFont(TypedDict):
     condensed: bool
     color_glyphs: bool
     monospace: bool
+    variation: Optional[Dict[str, float]]
     weight: float
     width: float
+    slant: float
     traits: int
 
+    # The following is used by C code to get a face from the pattern
+    axis_map: NotRequired[Dict[str, float]]
+    features: NotRequired[Tuple[ParsedFontFeature, ...]]
 
-def coretext_all_fonts() -> Tuple[CoreTextFont, ...]:
+
+class CTFace:
+    path: Optional[str]
+    def __init__(self, descriptor: Optional[CoreTextFont] = None, path: str = ''): ...
+    def get_variable_data(self) -> VariableData: ...
+    def identify_for_debug(self) -> str: ...
+    def postscript_name(self) -> str: ...
+    def set_size(self, sz_in_pts: float, dpi_x: float, dpi_y: float) -> None: ...
+    def render_sample_text(
+        self, text: str, width: int, height: int, fg_color: int = 0xffffff,
+    ) -> tuple[bytes, int, int]: ...
+    def render_codepoint(self, cp: int, fg_color: int = 0xffffff) -> tuple[bytes, int, int]: ...
+    def get_variation(self) -> Optional[Dict[str, float]]: ...
+    def get_features(self) -> Dict[str, Optional[FeatureData]]: ...
+    def applied_features(self) -> Dict[str, str]: ...
+
+
+def coretext_all_fonts(monospaced_only: bool) -> Tuple[CoreTextFont, ...]:
     pass
+
+
+class ParsedFontFeature:
+    def __init__(self, s: str): ...
 
 
 def add_timer(
@@ -482,32 +555,49 @@ def add_borders_rect(
 def init_borders_program() -> None:
     pass
 
+def init_trail_program() -> None:
+    pass
 
 def os_window_has_background_image(os_window_id: int) -> bool:
     pass
 
 
+def dbus_set_notification_callback(c: Optional[Callable[[str, int, Union[str, int]], None]]) -> None: ...
+
 def dbus_send_notification(
     app_name: str,
-    icon: str,
-    summary: str,
+    app_icon: str,
+    title: str,
     body: str,
-    action_name: str,
+    actions: dict[str, str],
     timeout: int = -1,
     urgency: int = 1,
+    replaces: int = 0,
+    category: str = '',
+    muted: bool = False,
 ) -> int:
     pass
 
 
+def dbus_close_notification(dbus_notification_id: int) -> bool: ...
+
+
 def cocoa_send_notification(
-    identifier: Optional[str],
+    appname: str,
+    identifier: str,
     title: str,
-    body: Optional[str],
-    subtitle: Optional[str],
+    body: str,
+    category: MacOSNotificationCategory,
+    categories: tuple[MacOSNotificationCategory, ...],
+    image_path: str = '',
     urgency: int = 1,
+    muted: bool = False,
 ) -> None:
     pass
 
+def cocoa_bundle_image_as_png(path_or_identifier: str, output_path: str = '', image_size: int = 256, image_type: int = 1) -> bytes: ...
+def cocoa_remove_delivered_notification(identifier: str) -> bool: ...
+def cocoa_live_delivered_notifications() -> bool: ...
 
 def create_os_window(
     get_window_size: Callable[[int, int, int, int, float, float], Tuple[int,
@@ -556,16 +646,15 @@ def get_options() -> Options:
     pass
 
 
-def parse_font_feature(ff: str) -> bytes:
-    pass
-
-
 def glfw_primary_monitor_size() -> Tuple[int, int]:
     pass
 
 
 def set_default_window_icon(path: str) -> None:
     pass
+
+
+def set_os_window_icon(os_window_id: int, path: str | None | bytes = None) -> None: ...
 
 
 def set_custom_cursor(
@@ -592,7 +681,7 @@ def glfw_terminate() -> None:
 def glfw_init(
     path: str, edge_spacing_func: Callable[[EdgeLiteral], float], debug_keyboard: bool = False, debug_rendering: bool = False,
     wayland_enable_ime: bool = True
-) -> bool:
+) -> tuple[bool, bool]:
     pass
 
 
@@ -672,6 +761,10 @@ class Color:
         pass
 
     @property
+    def is_dark(self) -> bool:
+        pass
+
+    @property
     def as_sgr(self) -> str:
         pass
 
@@ -703,10 +796,47 @@ class Color:
 
 class ColorProfile:
 
-    default_bg: int
+    # The dynamic color properties return the current color value. Use delattr
+    # to reset them to configured value.
+    @property
+    def default_fg(self) -> Color: ...
+    @default_fg.setter
+    def default_fg(self, val: Union[int|Color]) -> None: ...
 
-    def as_dict(self) -> Dict[str, Optional[int]]:
-        pass
+    @property
+    def default_bg(self) -> Color: ...
+    @default_bg.setter
+    def default_bg(self, val: Union[int|Color]) -> None: ...
+
+    @property
+    def cursor_color(self) -> Optional[Color]: ...
+    @cursor_color.setter
+    def cursor_color(self, val: Union[None|int|Color]) -> None: ...
+
+    @property
+    def cursor_text_color(self) -> Optional[Color]: ...
+    @cursor_text_color.setter
+    def cursor_text_color(self, val: Union[None|int|Color]) -> None: ...
+
+    @property
+    def highlight_fg(self) -> Optional[Color]: ...
+    @highlight_fg.setter
+    def highlight_fg(self, val: Union[None|int|Color]) -> None: ...
+
+    @property
+    def highlight_bg(self) -> Optional[Color]: ...
+    @highlight_bg.setter
+    def highlight_bg(self, val: Union[None|int|Color]) -> None: ...
+
+    @property
+    def visual_bell_color(self) -> Optional[Color]: ...
+    @visual_bell_color.setter
+    def visual_bell_color(self, val: Union[None|int|Color]) -> None: ...
+
+    def __init__(self, opts: Optional[Options] = None): ...
+
+    def as_dict(self) -> Dict[str, int | None | tuple[tuple[Color, float], ...]]: ...
+    def basic_colors(self) -> Dict[str, int | None | tuple[tuple[Color, float], ...]]: ...
 
     def as_color(self, val: int) -> Optional[Color]:
         pass
@@ -720,17 +850,15 @@ class ColorProfile:
     def reset_color(self, num: int) -> None:
         pass
 
-    def update_ansi_color_table(self, val: int) -> None:
-        pass
+    def reload_from_opts(self, opts: Optional[Options] = None) -> None: ...
 
-    def set_configured_colors(
-        self, fg: int, bg: int, cursor: int = 0, cursor_text: int = 0, highlight_fg: int = 0, highlight_bg: int = 0, visual_bell_color: int = 0
-    ) -> None:
-        pass
+    def get_transparent_background_color(self, index: int) -> Color | None: ...
+    def set_transparent_background_color(self, index: int, color: Color | None = None, opacity: float | None = None) -> None: ...
 
 
 def patch_color_profiles(
-    spec: Dict[str, Optional[int]], profiles: Tuple[ColorProfile, ...], change_configured: bool
+        spec: Dict[str, Optional[int]], transparent_background_colors: tuple[tuple[Color, float], ...],
+        profiles: Tuple[ColorProfile, ...], change_configured: bool
 ) -> None:
     pass
 
@@ -744,7 +872,7 @@ def os_window_font_size(
     pass
 
 
-def cocoa_set_notification_activated_callback(identifier: Optional[Callable[[str], None]]) -> None:
+def cocoa_set_notification_activated_callback(identifier: Optional[Callable[[str, str, str], None]]) -> None:
     pass
 
 
@@ -765,6 +893,10 @@ def cocoa_set_app_icon(icon_path: str, app_path: Optional[str] = None) -> None:
 
 
 def cocoa_set_dock_icon(icon_path: str) -> None:
+    pass
+
+
+def cocoa_show_progress_bar_on_dock_icon(progress: float = -100) -> None:
     pass
 
 
@@ -884,12 +1016,25 @@ def ring_bell() -> None:
     pass
 
 
-def concat_cells(cell_width: int, cell_height: int, is_32_bit: bool, cells: Tuple[bytes, ...]) -> bytes:
+def concat_cells(cell_width: int, cell_height: int, is_32_bit: bool, cells: Tuple[bytes, ...], bgcolor: int = 0) -> bytes:
     pass
 
 
-def current_fonts() -> Dict[str, Any]:
-    pass
+FontFace = Union[Face, CTFace]
+
+class CurrentFonts(TypedDict):
+    medium: FontFace
+    bold: FontFace
+    italic: FontFace
+    bi: FontFace
+    symbol: Tuple[FontFace, ...]
+    fallback: Tuple[FontFace, ...]
+    font_sz_in_pts: float
+    logical_dpi_x: float
+    logical_dpi_y: float
+
+
+def current_fonts(os_window_id: int = 0) -> CurrentFonts: ...
 
 
 def remove_window(os_window_id: int, tab_id: int, window_id: int) -> None:
@@ -980,8 +1125,7 @@ def parse_input_from_terminal(
 
 class Line:
 
-    def sprite_at(self, cell: int) -> Tuple[int, int, int]:
-        pass
+    def sprite_at(self, cell: int) -> int: ...
 
 
 def test_shape(line: Line,
@@ -1005,15 +1149,9 @@ def set_send_sprite_to_gpu(
 
 
 def set_font_data(
-    box_drawing_func: Callable[[int, int, int, float],
-                               Tuple[int, Union[bytearray, bytes, Array[c_ubyte]]]],
-    prerender_func: Callable[
-        [int, int, int, int, int, int, int, float, float, float, float],
-        Tuple[Tuple[int, ...], Tuple[Array[c_ubyte], ...]]],
-    descriptor_for_idx: Callable[[int], Tuple[FontObject, bool, bool]],
+    descriptor_for_idx: Callable[[int], Tuple[Union[FontObject|str], bool, bool]],
     bold: int, italic: int, bold_italic: int, num_symbol_fonts: int,
     symbol_maps: Tuple[Tuple[int, int, int], ...], font_sz_in_pts: float,
-    font_feature_settings: Dict[str, Tuple[FontFeature, ...]],
     narrow_symbols: Tuple[Tuple[int, int, int], ...],
 ) -> None:
     pass
@@ -1023,9 +1161,7 @@ def get_fallback_font(text: str, bold: bool, italic: bool) -> Any:
     pass
 
 
-def create_test_font_group(sz: float, dpix: float,
-                           dpiy: float) -> Tuple[int, int]:
-    pass
+def create_test_font_group(sz: float, dpix: float, dpiy: float) -> tuple[int, int, int]: ...
 
 
 class HistoryBuf:
@@ -1044,6 +1180,8 @@ class LineBuf:
 
     def line(self, num: int) -> Line:
         pass
+
+    def as_ansi(self, callback: Callable[[str], None]) -> None: ...
 
 
 class Cursor:
@@ -1066,6 +1204,8 @@ class Screen:
     historybuf: HistoryBuf
     linebuf: LineBuf
     in_bracketed_paste_mode: bool
+    in_band_resize_notification: bool
+    color_preference_notification: bool
     cursor_visible: bool
     scrolled_by: int
     cursor: Cursor
@@ -1084,6 +1224,11 @@ class Screen:
             test_child: Any = None
     ):
         pass
+
+    def test_create_write_buffer(self) -> memoryview: ...
+    def test_commit_write_buffer(self, inp: memoryview, output: memoryview) -> int: ...
+    def test_parse_written_data(self, dump_callback: None = None) -> None: ...
+    def hyperlink_for_id(self, hyperlink_id: int) -> str: ...
 
     def cursor_at_prompt(self) -> bool:
         pass
@@ -1106,7 +1251,7 @@ class Screen:
     def draw(self, text: str) -> None:
         pass
 
-    def dump_lines_with_attrs(self, acc: Callable[[str], None]) -> None:
+    def dump_lines_with_attrs(self, acc: Callable[[str], None], which_screen: int = -1) -> None:
         pass
 
     def apply_sgr(self, text: str) -> None:
@@ -1155,6 +1300,9 @@ class Screen:
         pass
 
     def scroll_to_prompt(self, num_of_prompts: int = -1) -> bool:
+        pass
+
+    def set_last_visited_prompt(self, visual_y: int = 0) -> bool:
         pass
 
     def reverse_scroll(self, amt: int, fill_from_scrollback: bool = False) -> bool:
@@ -1248,6 +1396,7 @@ class ChildMonitor:
         dump_callback: Optional[Callable[[int, str, Any], None]],
         talk_fd: int = -1,
         listen_fd: int = -1,
+        verify_peer_uid: bool = False,
     ):
         pass
 
@@ -1342,6 +1491,7 @@ def spawn(
     handled_signals: Tuple[int, ...],
     kitten_exe: str,
     forward_stdio: bool,
+    pass_fds: tuple[int, ...],
 ) -> int:
     pass
 
@@ -1455,10 +1605,6 @@ def sigqueue(pid: int, signal: int, value: int) -> None:
     pass
 
 
-def random_unix_socket() -> int:
-    pass
-
-
 def read_signals(fd: int, callback: Callable[[SignalInfo], None]) -> None:
     pass
 
@@ -1468,10 +1614,6 @@ def install_signal_handlers(*signals: int) -> Tuple[int, int]:
 
 
 def remove_signal_handlers() -> None:
-    pass
-
-
-def getpeereid(fd: int) -> Tuple[int, int]:
     pass
 
 
@@ -1556,19 +1698,19 @@ class SingleKey:
 
 def set_use_os_log(yes: bool) -> None: ...
 def get_docs_ref_map() -> bytes: ...
-def clearenv() -> None: ...
 def set_clipboard_data_types(ct: int, mime_types: Tuple[str, ...]) -> None: ...
 def get_clipboard_mime(ct: int, mime: Optional[str], callback: Callable[[bytes], None]) -> None: ...
 def run_with_activation_token(func: Callable[[str], None]) -> bool: ...
 def make_x11_window_a_dock_window(x11_window_id: int, strut: Tuple[int, int, int, int, int, int, int, int, int, int, int, int]) -> None: ...
-def unicode_database_version() -> Tuple[int, int, int]: ...
 def wrapped_kitten_names() -> List[str]: ...
 def expand_ansi_c_escapes(test: str) -> str: ...
 def update_tab_bar_edge_colors(os_window_id: int) -> bool: ...
 def mask_kitty_signals_process_wide() -> None: ...
 def is_modifier_key(key: int) -> bool: ...
-def base64_encode(src: Union[bytes,str], add_padding: bool = False) -> bytes: ...
-def base64_decode(src: Union[bytes,str]) -> bytes: ...
+def base64_encode(src: Union[str, ReadableBuffer], add_padding: bool = False) -> bytes: ...
+def base64_encode_into(src: Union[str, ReadableBuffer], output: WriteableBuffer, add_padding: bool = False) -> int: ...
+def base64_decode(src: Union[str, ReadableBuffer]) -> bytes: ...
+def base64_decode_into(src: Union[str, ReadableBuffer], output: WriteableBuffer) -> int: ...
 def cocoa_recreate_global_menu() -> None: ...
 def cocoa_clear_global_shortcuts() -> None: ...
 def update_pointer_shape(os_window_id: int) -> None: ...
@@ -1584,3 +1726,61 @@ def monotonic() -> float: ...
 def timed_debug_print(x: str) -> None: ...
 def opengl_version_string() -> str: ...
 def systemd_move_pid_into_new_scope(pid: int, scope_name: str, description: str) -> str: ...
+def play_desktop_sound_async(name: str, event_id: str = 'test sound', is_path: bool = False, theme_name: str = '') -> str: ...
+def cocoa_play_system_sound_by_id_async(sound_id: int) -> None: ...
+def glfw_get_system_color_theme(query_if_unintialized: bool = True) -> Literal['light', 'dark', 'no_preference']: ...
+def set_redirect_keys_to_overlay(os_window_id: int, tab_id: int, window_id: int, overlay_window_id: int) -> None: ...
+def buffer_keys_in_window(os_window_id: int, tab_id: int, window_id: int, enabled: bool = True) -> bool: ...
+def sprite_idx_to_pos(idx: int, xnum: int, ynum: int) -> tuple[int, int, int]: ...
+def render_box_char(ch: int, width: int, height: int, scale: float = 1.0, dpi_x: float = 96.0, dpi_y: float = 96.0) -> bytes: ...
+def run_at_exit_cleanup_functions() -> None: ...
+DecorationTypes = Literal[
+    'curl', 'dashed', 'dotted', 'double', 'straight', 'strikethrough', 'beam_cursor', 'underline_cursor', 'hollow_cursor', 'missing']
+def render_decoration(
+    which: DecorationTypes, cell_width: int, cell_height: int, underline_position: int, underline_thickness: int, dpi: float = 96.0
+) -> bytes: ...
+def os_window_is_invisible(os_window_id: int) -> bool: ...
+
+class MousePosition(TypedDict):
+    cell_x: int
+    cell_y: int
+    in_left_half_of_cell: bool
+
+def get_mouse_data_for_window(os_window_id: int, tab_id: int, window_id: int) -> Optional[MousePosition]: ...
+
+
+class StreamingBase64Decoder:
+    # reset the state to empty to start decoding a new stream
+    def reset(self) -> None: ...
+    # decode the specified data
+    def decode(self, data: ReadableBuffer) -> bytes: ...
+    # decode the specified data, return number of bytes written dest should be as large as src (technically 3/4 src + 2)
+    def decode_into(self, dest: WriteableBuffer, src: ReadableBuffer) -> int: ...
+    # whether the data stream decoded so far is complete or not
+    def needs_more_data(self) -> bool: ...
+
+
+class StreamingBase64Encodeer:
+    def __init__(self, add_trailing_bytes: bool = True) -> None: ...
+    # encode the specified data
+    def encode(self, data: ReadableBuffer) -> bytes: ...
+    # reset the state to empty to start encoding a new stream, return any trailing bytes from the previous encode call
+    def reset(self) -> bytes: ...
+    # encode the specified data, return number of bytes written dest should be at least 4/3 *src + 2 bytes in size
+    def encode_into(self, dest: WriteableBuffer, src: ReadableBuffer) -> int: ...
+
+
+
+class DiskCache:
+    small_hole_threshold: int
+    defrag_factor: int
+    @property
+    def total_size(self) -> int: ...
+
+    def add(self, key: bytes, data: bytes) -> None: ...
+    def remove(self, key: bytes) -> bool: ...
+    def remove_from_ram(self, predicate: Callable[[bytes], bool]) -> int: ...
+    def num_cached_in_ram(self) -> int: ...
+    def get(self, key: bytes, store_in_ram: bool = False) -> bytes: ...  # raises KeyError if not found
+    def size_on_disk(self) -> int: ...
+    def clear(self) -> None: ...

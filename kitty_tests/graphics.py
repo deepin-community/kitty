@@ -137,10 +137,11 @@ def put_helpers(self, cw, ch, cols=10, lines=5):
         iid += 1
         imgid = kw.pop('id', None) or iid
         no_id = kw.pop('no_id', False)
+        a = kw.pop('a', 'T')
         if no_id:
-            cmd = 'a=T,f=24,s=%d,v=%d,%s' % (w, h, put_cmd(**kw))
+            cmd = f'a={a},f=24,s=%d,v=%d,%s' % (w, h, put_cmd(**kw))
         else:
-            cmd = 'a=T,f=24,i=%d,s=%d,v=%d,%s' % (imgid, w, h, put_cmd(**kw))
+            cmd = f'a={a},f=24,i=%d,s=%d,v=%d,%s' % (imgid, w, h, put_cmd(**kw))
         data = b'x' * w * h * 3
         res = send_command(screen, cmd, data)
         return imgid, parse_response(res)
@@ -233,32 +234,46 @@ class TestGraphics(BaseTest):
             for key, val in data.items():
                 self.ae(dc.get(key_as_bytes(key)), val)
 
-        def reset(small_hole_threshold=0):
+        def reset(small_hole_threshold=0, defrag_factor=2):
             nonlocal dc, data, s
             s = self.create_screen()
             dc = s.grman.disk_cache
             dc.small_hole_threshold = small_hole_threshold
+            dc.defrag_factor = defrag_factor
             data = {}
 
+        holes_to_create = 2, 4, 6, 8
         for i in range(25):
             self.assertIsNone(add(i, f'{i}' * i))
+            if i <= max(holes_to_create):
+                # We wait here to ensure data is written in order, otherwise the
+                # holes test below can fail
+                self.assertTrue(dc.wait_for_write())
 
         self.assertEqual(dc.total_size, sum(map(len, data.values())))
         self.assertTrue(dc.wait_for_write())
         check_data()
         sz = dc.size_on_disk()
         self.assertEqual(sz, sum(map(len, data.values())))
-        for x in (2, 4, 6, 8):
+        self.assertFalse(dc.holes())
+        holes = set()
+        for x in holes_to_create:
             remove(x)
+            holes.add(x)
             check_data()
             self.assertRaises(KeyError, dc.get, key_as_bytes(x))
             self.assertEqual(sz, dc.size_on_disk())
+            self.assertEqual(holes, {x[1] for x in dc.holes()})
         self.assertEqual(sz, dc.size_on_disk())
-        for x in ('xy', 'C'*4, 'B'*6, 'A'*8):
+        # fill holes largest first to ensure small one doesn't go into large accidentally causing fragmentation
+        for i, x in enumerate(sorted(holes, reverse=True)):
+            x = 'ABCDEFGH'[i] * x
             add(x, x)
             self.assertTrue(dc.wait_for_write())
-            self.assertEqual(sz, dc.size_on_disk())
             check_data()
+            holes.discard(len(x))
+            self.assertEqual(holes, {x[1] for x in dc.holes()})
+            self.assertEqual(sz, dc.size_on_disk(), f'Disk cache has unexpectedly grown from {sz} to {dc.size_on_disk} with data: {x!r}')
         check_data()
         dc.clear()
         st = time.monotonic()
@@ -307,26 +322,41 @@ class TestGraphics(BaseTest):
         dc.remove_from_ram(clear_predicate)
         self.assertEqual(dc.num_cached_in_ram(), 0)
 
-        reset(512)
+        reset(small_hole_threshold=512, defrag_factor=20)
         self.assertIsNone(add(1, '1' * 1024))
         self.assertIsNone(add(2, '2' * 1024))
         dc.wait_for_write()
         sz = dc.size_on_disk()
         remove(1)
         self.ae(sz, dc.size_on_disk())
+        self.ae({x[1] for x in dc.holes()}, {1024})
         self.assertIsNone(add(3, '3' * 800))
         dc.wait_for_write()
+        self.assertFalse(dc.holes())
         self.ae(sz, dc.size_on_disk())
         self.assertIsNone(add(4, '4' * 100))
         sz += 100
         dc.wait_for_write()
         self.ae(sz, dc.size_on_disk())
         check_data()
+        self.assertFalse(dc.holes())
         remove(4)
+        self.assertFalse(dc.holes())
         self.assertIsNone(add(5, '5' * 10))
         sz += 10
         dc.wait_for_write()
         self.ae(sz, dc.size_on_disk())
+
+        # test hole coalescing
+        reset(defrag_factor=20)
+        for i in range(1, 6):
+            self.assertIsNone(add(i, str(i)*i))
+            dc.wait_for_write()
+        remove(2)
+        remove(4)
+        self.assertEqual(dc.holes(), {(1, 2), (6, 4)})
+        remove(3)
+        self.assertEqual(dc.holes(), {(1, 9)})
 
     def test_suppressing_gr_command_responses(self):
         s, g, pl, sl = load_helpers(self)
@@ -380,6 +410,17 @@ class TestGraphics(BaseTest):
         self.ae(pl('mnop', m=0), 'OK')
         img = g.image_for_client_id(1)
         self.ae(img['data'], b'abcdefghijklmnop')
+
+        # Test interrupted and retried chunked load
+        self.assertIsNone(pl('abcd', s=2, v=2, m=1))
+        self.assertIsNone(pl('efgh', m=1))
+        send_command(s, 'a=d')  # delete command should clear partial transfer
+        self.assertIsNone(pl('abcd', s=2, v=2, m=1))
+        self.assertIsNone(pl('efgh', m=1))
+        self.assertIsNone(pl('ijkl', m=1))
+        self.ae(pl('1234', m=0), 'OK')
+        img = g.image_for_client_id(1)
+        self.ae(img['data'], b'abcdefghijkl1234')
 
         random_data = byte_block(32 * 1024)
         sl(
@@ -542,6 +583,16 @@ class TestGraphics(BaseTest):
         self.ae(s.grman.image_count, count - 1)
         delete(I=1)
         self.ae(s.grman.image_count, count - 2)
+        cn = 1117
+        li('abc', s=1, v=1, f=24, I=cn)
+        first_id = g.image_for_client_number(cn)['internal_id']
+        li('abc', s=1, v=1, f=24, I=cn)
+        second_id = g.image_for_client_number(cn)['internal_id']
+        self.assertNotEqual(first_id, second_id)
+        count = s.grman.image_count
+        delete(I=cn)
+        self.ae(g.image_for_client_number(cn)['internal_id'], first_id)
+        self.ae(s.grman.image_count, count - 1)
         s.reset()
         self.assertEqual(g.disk_cache.total_size, 0)
 
@@ -1001,9 +1052,26 @@ class TestGraphics(BaseTest):
                 cmd += ',' + ','.join(f'{k}={v}' for k, v in kw.items())
             send_command(s, cmd)
 
+        iid = put_image(s, cw, ch, a='t')[0]
+        self.ae(s.grman.image_count, 1)
+        delete('I', i=iid)
+        self.ae(s.grman.image_count, 0)
+        iid1 = put_image(s, cw, ch, a='t')[0]
+        iid2 = put_image(s, cw, ch, a='t')[0]
+        self.ae(s.grman.image_count, 2)
+        delete('R', x=iid1, y=iid2)
+        self.ae(s.grman.image_count, 0)
+
         put_image(s, cw, ch)
         delete()
-        self.ae(len(layers(s)), 0), self.ae(s.grman.image_count, 1)
+        self.ae(s.grman.image_count, 1)
+        self.ae(len(layers(s)), 0)
+        delete('A')
+        self.ae(s.grman.image_count, 1)
+        s.reset()
+        self.ae(s.grman.image_count, 0)
+        put_image(s, cw, ch)
+        self.ae(s.grman.image_count, 1)
         delete('A')
         self.ae(s.grman.image_count, 0)
         self.assertEqual(s.grman.disk_cache.total_size, 0)
@@ -1051,6 +1119,18 @@ class TestGraphics(BaseTest):
         self.ae(put_ref(s, id=iid), (iid, ('ENOENT', f'i={iid}')))
         self.ae(s.grman.image_count, 0)
         self.assertEqual(s.grman.disk_cache.total_size, 0)
+
+        # test delete but not free
+        s.reset()
+        iid = 9999999
+        self.ae(put_image(s, cw, ch, id=iid), (iid, 'OK'))
+        self.ae(put_ref(s, id=iid), (iid, ('OK', f'i={iid}')))
+        self.ae(put_image(s, cw, ch, id=iid+1), (iid+1, 'OK'))
+        self.ae(put_ref(s, id=iid+1), (iid+1, ('OK', f'i={iid+1}')))
+        delete('i', i=iid)
+        self.ae(s.grman.image_count, 2)
+        delete('I', i=iid+1)
+        self.ae(s.grman.image_count, 1)
 
     def test_animation_frame_loading(self):
         s = self.create_screen()
@@ -1158,6 +1238,7 @@ class TestGraphics(BaseTest):
         self.assertIsNone(li(a='d', d='f', i=1))
         img = g.image_for_client_id(1)
         self.assertEqual(img['data'], b'5' * 36)
+        self.ae(g.image_count, 1)
         self.assertIsNone(li(a='d', d='F', i=1))
         self.ae(g.image_count, 0)
         self.assertEqual(g.disk_cache.total_size, 0)
@@ -1209,3 +1290,40 @@ class TestGraphics(BaseTest):
         s.reset()
         self.ae(g.image_count, 0)
         self.assertEqual(g.disk_cache.total_size, 0)
+
+    @unittest.skipIf(Image is None, 'PIL not available, skipping PNG tests')
+    def test_cached_rgba_conversion(self):
+        from kitty.render_cache import ImageRenderCacheForTesting
+        w, h = 5, 3
+        rgba_data = byte_block(w * h * 4)
+        img = Image.frombytes('RGBA', (w, h), rgba_data)
+        buf = BytesIO()
+        img.save(buf, 'PNG')
+        png_data = buf.getvalue()
+        with tempfile.TemporaryDirectory() as cache_path:
+            irc = ImageRenderCacheForTesting(cache_path)
+            srcs, outputs = [], []
+            for i in range(2 * irc.max_entries):
+                with open(os.path.join(cache_path, f'{i}.png'), 'wb') as f:
+                    f.write(png_data)
+                srcs.append(f.name)
+                outputs.append(irc.render(f.name))
+                entries = list(irc.entries())
+                self.assertLessEqual(len(entries), irc.max_entries)
+            self.ae(irc.num_of_renders, len(outputs))
+            remaining_outputs = outputs[-irc.max_entries:]
+            for x in remaining_outputs:
+                self.assertTrue(os.path.exists(x))
+            for x in outputs[:-irc.max_entries]:
+                self.assertFalse(os.path.exists(x))
+            self.assertLess(os.path.getmtime(remaining_outputs[0]), os.path.getmtime(remaining_outputs[1]))
+            remaining_srcs = srcs[-irc.max_entries:]
+            self.ae(irc.render(remaining_srcs[0]), remaining_outputs[0])
+            self.ae(irc.num_of_renders, len(outputs))
+            self.assertGreater(os.path.getmtime(remaining_outputs[0]), os.path.getmtime(remaining_outputs[1]))
+
+            width, height, fd = irc(remaining_srcs[-1])
+            with open(fd, 'rb') as f:
+                self.ae((width, height), (w, h))
+                f.seek(8)
+                self.ae(rgba_data, f.read())

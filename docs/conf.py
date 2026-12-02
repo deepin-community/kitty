@@ -29,7 +29,7 @@ if kitty_src not in sys.path:
 
 from kitty.conf.types import Definition, expand_opt_references  # noqa
 from kitty.constants import str_version, website_url # noqa
-from kitty.fast_data_types import Shlex  # noqa
+from kitty.fast_data_types import Shlex, TEXT_SIZE_CODE  # noqa
 
 # config {{{
 # -- Project information -----------------------------------------------------
@@ -119,6 +119,7 @@ def go_version(go_mod_path: str) -> str:  # {{{
 string_replacements = {
     '_kitty_install_cmd': 'curl -L https://sw.kovidgoyal.net/kitty/installer.sh | sh /dev/stdin',
     '_build_go_version': go_version('../go.mod'),
+    '_text_size_code': str(TEXT_SIZE_CODE),
 }
 
 
@@ -282,12 +283,28 @@ if you specify a program-to-run you can use the special placeholder
                 p(f'\nThe source code for this kitten is `available on GitHub <{scurl}>`_.')
                 p('\nCommand Line Interface')
                 p('-' * 72)
+                appname = f'kitten {kitten}'
+                if kitten in ('panel', 'broadcast', 'remote_file'):
+                    appname = 'kitty +' + appname
                 p('\n\n' + option_spec_as_rst(
-                    data['options'], message=data['help_text'], usage=data['usage'], appname=f'kitty +kitten {kitten}',
-                    heading_char='^'))
+                    data['options'], message=data['help_text'], usage=data['usage'], appname=appname, heading_char='^'))
 
 # }}}
 
+
+def write_color_names_table() -> None: # {{{
+    from kitty.rgb import color_names
+    def s(c: Any) -> str:
+        return f'{c.red:02x}/{c.green:02x}/{c.blue:02x}'
+    with open('generated/color-names.rst', 'w') as f:
+        p = partial(print, file=f)
+        p('=' * 50, '=' * 20)
+        p('Name'.ljust(50), 'RGB value')
+        p('=' * 50, '=' * 20)
+        for name, col in color_names.items():
+            p(name.ljust(50), s(col))
+        p('=' * 50, '=' * 20)
+# }}}
 
 def write_remote_control_protocol_docs() -> None:  # {{{
     from kitty.rc.base import RemoteCommand, all_command_names, command_for_name
@@ -317,8 +334,10 @@ def write_remote_control_protocol_docs() -> None:  # {{{
                     else:
                         title = f'{title} (optional)'
                 p(f':code:`{title}`')
-                p(' ', desc), p()
-        p(), p()
+                p(' ', desc)
+                p()
+        p()
+        p()
 
     with open('generated/rc.rst', 'w') as f:
         p = partial(print, file=f)
@@ -701,7 +720,7 @@ def setup_man_pages() -> None:
     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     for x in glob.glob(os.path.join(base, 'docs/kittens/*.rst')):
         kn = os.path.basename(x).rpartition('.')[0]
-        if kn == 'custom':
+        if kn in ('custom', 'developing-builtin-kittens'):
             continue
         cd = get_kitten_cli_docs(kn) or {}
         khn = kn.replace('_', '-')
@@ -748,6 +767,7 @@ def setup(app: Any) -> None:
     kn = all_kitten_names()
     write_cli_docs(kn)
     write_remote_control_protocol_docs()
+    write_color_names_table()
     write_conf_docs(app, kn)
     app.add_config_value('string_replacements', {}, True)
     app.connect('source-read', replace_string)

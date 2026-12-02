@@ -45,6 +45,19 @@ convert_from_opts_disable_ligatures(PyObject *py_opts, Options *opts) {
 }
 
 static void
+convert_from_python_font_features(PyObject *val, Options *opts) {
+    font_features(val, opts);
+}
+
+static void
+convert_from_opts_font_features(PyObject *py_opts, Options *opts) {
+    PyObject *ret = PyObject_GetAttrString(py_opts, "font_features");
+    if (ret == NULL) return;
+    convert_from_python_font_features(ret, opts);
+    Py_DECREF(ret);
+}
+
+static void
 convert_from_python_modify_font(PyObject *val, Options *opts) {
     modify_font(val, opts);
 }
@@ -54,6 +67,45 @@ convert_from_opts_modify_font(PyObject *py_opts, Options *opts) {
     PyObject *ret = PyObject_GetAttrString(py_opts, "modify_font");
     if (ret == NULL) return;
     convert_from_python_modify_font(ret, opts);
+    Py_DECREF(ret);
+}
+
+static void
+convert_from_python_box_drawing_scale(PyObject *val, Options *opts) {
+    box_drawing_scale(val, opts);
+}
+
+static void
+convert_from_opts_box_drawing_scale(PyObject *py_opts, Options *opts) {
+    PyObject *ret = PyObject_GetAttrString(py_opts, "box_drawing_scale");
+    if (ret == NULL) return;
+    convert_from_python_box_drawing_scale(ret, opts);
+    Py_DECREF(ret);
+}
+
+static void
+convert_from_python_undercurl_style(PyObject *val, Options *opts) {
+    opts->undercurl_style = undercurl_style(val);
+}
+
+static void
+convert_from_opts_undercurl_style(PyObject *py_opts, Options *opts) {
+    PyObject *ret = PyObject_GetAttrString(py_opts, "undercurl_style");
+    if (ret == NULL) return;
+    convert_from_python_undercurl_style(ret, opts);
+    Py_DECREF(ret);
+}
+
+static void
+convert_from_python_underline_exclusion(PyObject *val, Options *opts) {
+    underline_exclusion(val, opts);
+}
+
+static void
+convert_from_opts_underline_exclusion(PyObject *py_opts, Options *opts) {
+    PyObject *ret = PyObject_GetAttrString(py_opts, "underline_exclusion");
+    if (ret == NULL) return;
+    convert_from_python_underline_exclusion(ret, opts);
     Py_DECREF(ret);
 }
 
@@ -124,7 +176,7 @@ convert_from_opts_cursor_underline_thickness(PyObject *py_opts, Options *opts) {
 
 static void
 convert_from_python_cursor_blink_interval(PyObject *val, Options *opts) {
-    opts->cursor_blink_interval = parse_s_double_to_monotonic_t(val);
+    cursor_blink_interval(val, opts);
 }
 
 static void
@@ -145,6 +197,45 @@ convert_from_opts_cursor_stop_blinking_after(PyObject *py_opts, Options *opts) {
     PyObject *ret = PyObject_GetAttrString(py_opts, "cursor_stop_blinking_after");
     if (ret == NULL) return;
     convert_from_python_cursor_stop_blinking_after(ret, opts);
+    Py_DECREF(ret);
+}
+
+static void
+convert_from_python_cursor_trail(PyObject *val, Options *opts) {
+    opts->cursor_trail = parse_ms_long_to_monotonic_t(val);
+}
+
+static void
+convert_from_opts_cursor_trail(PyObject *py_opts, Options *opts) {
+    PyObject *ret = PyObject_GetAttrString(py_opts, "cursor_trail");
+    if (ret == NULL) return;
+    convert_from_python_cursor_trail(ret, opts);
+    Py_DECREF(ret);
+}
+
+static void
+convert_from_python_cursor_trail_decay(PyObject *val, Options *opts) {
+    cursor_trail_decay(val, opts);
+}
+
+static void
+convert_from_opts_cursor_trail_decay(PyObject *py_opts, Options *opts) {
+    PyObject *ret = PyObject_GetAttrString(py_opts, "cursor_trail_decay");
+    if (ret == NULL) return;
+    convert_from_python_cursor_trail_decay(ret, opts);
+    Py_DECREF(ret);
+}
+
+static void
+convert_from_python_cursor_trail_start_threshold(PyObject *val, Options *opts) {
+    opts->cursor_trail_start_threshold = PyLong_AsLong(val);
+}
+
+static void
+convert_from_opts_cursor_trail_start_threshold(PyObject *py_opts, Options *opts) {
+    PyObject *ret = PyObject_GetAttrString(py_opts, "cursor_trail_start_threshold");
+    if (ret == NULL) return;
+    convert_from_python_cursor_trail_start_threshold(ret, opts);
     Py_DECREF(ret);
 }
 
@@ -410,7 +501,7 @@ convert_from_opts_default_pointer_shape(PyObject *py_opts, Options *opts) {
 
 static void
 convert_from_python_pointer_shape_when_dragging(PyObject *val, Options *opts) {
-    opts->pointer_shape_when_dragging = pointer_shape(val);
+    dragging_pointer_shape(val, opts);
 }
 
 static void
@@ -475,7 +566,7 @@ convert_from_opts_enable_audio_bell(PyObject *py_opts, Options *opts) {
 
 static void
 convert_from_python_visual_bell_duration(PyObject *val, Options *opts) {
-    opts->visual_bell_duration = parse_s_double_to_monotonic_t(val);
+    visual_bell_duration(val, opts);
 }
 
 static void
@@ -890,84 +981,6 @@ convert_from_opts_dim_opacity(PyObject *py_opts, Options *opts) {
 }
 
 static void
-convert_from_python_mark1_foreground(PyObject *val, Options *opts) {
-    opts->mark1_foreground = color_as_int(val);
-}
-
-static void
-convert_from_opts_mark1_foreground(PyObject *py_opts, Options *opts) {
-    PyObject *ret = PyObject_GetAttrString(py_opts, "mark1_foreground");
-    if (ret == NULL) return;
-    convert_from_python_mark1_foreground(ret, opts);
-    Py_DECREF(ret);
-}
-
-static void
-convert_from_python_mark1_background(PyObject *val, Options *opts) {
-    opts->mark1_background = color_as_int(val);
-}
-
-static void
-convert_from_opts_mark1_background(PyObject *py_opts, Options *opts) {
-    PyObject *ret = PyObject_GetAttrString(py_opts, "mark1_background");
-    if (ret == NULL) return;
-    convert_from_python_mark1_background(ret, opts);
-    Py_DECREF(ret);
-}
-
-static void
-convert_from_python_mark2_foreground(PyObject *val, Options *opts) {
-    opts->mark2_foreground = color_as_int(val);
-}
-
-static void
-convert_from_opts_mark2_foreground(PyObject *py_opts, Options *opts) {
-    PyObject *ret = PyObject_GetAttrString(py_opts, "mark2_foreground");
-    if (ret == NULL) return;
-    convert_from_python_mark2_foreground(ret, opts);
-    Py_DECREF(ret);
-}
-
-static void
-convert_from_python_mark2_background(PyObject *val, Options *opts) {
-    opts->mark2_background = color_as_int(val);
-}
-
-static void
-convert_from_opts_mark2_background(PyObject *py_opts, Options *opts) {
-    PyObject *ret = PyObject_GetAttrString(py_opts, "mark2_background");
-    if (ret == NULL) return;
-    convert_from_python_mark2_background(ret, opts);
-    Py_DECREF(ret);
-}
-
-static void
-convert_from_python_mark3_foreground(PyObject *val, Options *opts) {
-    opts->mark3_foreground = color_as_int(val);
-}
-
-static void
-convert_from_opts_mark3_foreground(PyObject *py_opts, Options *opts) {
-    PyObject *ret = PyObject_GetAttrString(py_opts, "mark3_foreground");
-    if (ret == NULL) return;
-    convert_from_python_mark3_foreground(ret, opts);
-    Py_DECREF(ret);
-}
-
-static void
-convert_from_python_mark3_background(PyObject *val, Options *opts) {
-    opts->mark3_background = color_as_int(val);
-}
-
-static void
-convert_from_opts_mark3_background(PyObject *py_opts, Options *opts) {
-    PyObject *ret = PyObject_GetAttrString(py_opts, "mark3_background");
-    if (ret == NULL) return;
-    convert_from_python_mark3_background(ret, opts);
-    Py_DECREF(ret);
-}
-
-static void
 convert_from_python_close_on_child_death(PyObject *val, Options *opts) {
     opts->close_on_child_death = PyObject_IsTrue(val);
 }
@@ -1170,7 +1183,15 @@ convert_opts_from_python_opts(PyObject *py_opts, Options *opts) {
     if (PyErr_Occurred()) return false;
     convert_from_opts_disable_ligatures(py_opts, opts);
     if (PyErr_Occurred()) return false;
+    convert_from_opts_font_features(py_opts, opts);
+    if (PyErr_Occurred()) return false;
     convert_from_opts_modify_font(py_opts, opts);
+    if (PyErr_Occurred()) return false;
+    convert_from_opts_box_drawing_scale(py_opts, opts);
+    if (PyErr_Occurred()) return false;
+    convert_from_opts_undercurl_style(py_opts, opts);
+    if (PyErr_Occurred()) return false;
+    convert_from_opts_underline_exclusion(py_opts, opts);
     if (PyErr_Occurred()) return false;
     convert_from_opts_text_composition_strategy(py_opts, opts);
     if (PyErr_Occurred()) return false;
@@ -1185,6 +1206,12 @@ convert_opts_from_python_opts(PyObject *py_opts, Options *opts) {
     convert_from_opts_cursor_blink_interval(py_opts, opts);
     if (PyErr_Occurred()) return false;
     convert_from_opts_cursor_stop_blinking_after(py_opts, opts);
+    if (PyErr_Occurred()) return false;
+    convert_from_opts_cursor_trail(py_opts, opts);
+    if (PyErr_Occurred()) return false;
+    convert_from_opts_cursor_trail_decay(py_opts, opts);
+    if (PyErr_Occurred()) return false;
+    convert_from_opts_cursor_trail_start_threshold(py_opts, opts);
     if (PyErr_Occurred()) return false;
     convert_from_opts_scrollback_indicator_opacity(py_opts, opts);
     if (PyErr_Occurred()) return false;
@@ -1299,18 +1326,6 @@ convert_opts_from_python_opts(PyObject *py_opts, Options *opts) {
     convert_from_opts_background_tint_gaps(py_opts, opts);
     if (PyErr_Occurred()) return false;
     convert_from_opts_dim_opacity(py_opts, opts);
-    if (PyErr_Occurred()) return false;
-    convert_from_opts_mark1_foreground(py_opts, opts);
-    if (PyErr_Occurred()) return false;
-    convert_from_opts_mark1_background(py_opts, opts);
-    if (PyErr_Occurred()) return false;
-    convert_from_opts_mark2_foreground(py_opts, opts);
-    if (PyErr_Occurred()) return false;
-    convert_from_opts_mark2_background(py_opts, opts);
-    if (PyErr_Occurred()) return false;
-    convert_from_opts_mark3_foreground(py_opts, opts);
-    if (PyErr_Occurred()) return false;
-    convert_from_opts_mark3_background(py_opts, opts);
     if (PyErr_Occurred()) return false;
     convert_from_opts_close_on_child_death(py_opts, opts);
     if (PyErr_Occurred()) return false;

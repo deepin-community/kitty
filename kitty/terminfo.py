@@ -3,7 +3,8 @@
 
 import re
 from binascii import hexlify, unhexlify
-from typing import Dict, Generator, Optional, cast
+from collections.abc import Generator
+from typing import Literal, cast
 
 from kitty.options.types import Options
 
@@ -484,7 +485,7 @@ termcap_aliases.update({
         'FV FW FX FY FZ Fa Fb Fc Fd Fe Ff Fg Fh Fi Fj Fk Fl Fm Fn Fo '
         'Fp Fq Fr'.split(), 1)})
 
-queryable_capabilities = cast(Dict[str, str], numeric_capabilities.copy())
+queryable_capabilities = cast(dict[str, str], numeric_capabilities.copy())
 queryable_capabilities.update(string_capabilities)
 extra = (bool_capabilities | numeric_capabilities.keys() | string_capabilities.keys()) - set(termcap_aliases.values())
 no_termcap_for = frozenset(
@@ -517,13 +518,14 @@ def key_as_bytes(name: str) -> bytes:
     return ans.encode('ascii')
 
 
-def get_capabilities(query_string: str, opts: 'Options') -> Generator[str, None, None]:
+def get_capabilities(query_string: str, opts: 'Options', window_id: int = 0, os_window_id: int = 0) -> Generator[str, None, None]:
     from .fast_data_types import ERROR_PREFIX
 
-    def result(encoded_query_name: str, x: Optional[str] = None) -> str:
-        if not x:
-            valid = 0 if x is None else 1
-            return f'{valid}+r{encoded_query_name}'
+    def result(encoded_query_name: str, x: str | Literal[True] | None = None) -> str:
+        if x is None:
+            return f'0+r{encoded_query_name}'
+        if x is True:
+            return f'1+r{encoded_query_name}'
         return f'1+r{encoded_query_name}={hexlify(str(x).encode("utf-8")).decode("ascii")}'
 
     for encoded_query_name in query_string.split(';'):
@@ -533,7 +535,7 @@ def get_capabilities(query_string: str, opts: 'Options') -> Generator[str, None,
         elif name.startswith('kitty-query-'):
             from kittens.query_terminal.main import get_result
             name = name[len('kitty-query-'):]
-            rval = get_result(name)
+            rval = get_result(name, window_id, os_window_id)
             if rval is None:
                 from .utils import log_error
                 log_error('Unknown kitty terminfo query:', name)
@@ -542,7 +544,7 @@ def get_capabilities(query_string: str, opts: 'Options') -> Generator[str, None,
                 yield result(encoded_query_name, rval)
         else:
             if name in bool_capabilities:
-                yield result(encoded_query_name, '')
+                yield result(encoded_query_name, True)
                 continue
             try:
                 val = queryable_capabilities[name]

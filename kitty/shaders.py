@@ -2,9 +2,10 @@
 # License: GPLv3 Copyright: 2023, Kovid Goyal <kovid at kovidgoyal.net>
 
 import re
+from collections.abc import Callable, Iterator
 from functools import lru_cache, partial
 from itertools import count
-from typing import Any, Callable, Dict, Iterator, Optional, Set
+from typing import Any, Literal, NamedTuple, Optional
 
 from .constants import read_kitty_resource
 from .fast_data_types import (
@@ -22,13 +23,14 @@ from .fast_data_types import (
     GRAPHICS_PROGRAM,
     MARK,
     MARK_MASK,
-    NUM_UNDERLINE_STYLES,
     REVERSE,
     STRIKETHROUGH,
     TINT_PROGRAM,
+    TRAIL_PROGRAM,
     compile_program,
     get_options,
     init_cell_program,
+    init_trail_program,
 )
 
 
@@ -48,7 +50,7 @@ class Program:
     def __init__(self, name: str, vertex_name: str = '', fragment_name: str = '') -> None:
         self.name = name
         self.filename_number_counter = count(self.filename_number_base + 1)
-        self.filename_map: Dict[str, int] = {}
+        self.filename_map: dict[str, int] = {}
         if Program.include_pat is None:
             Program.include_pat = re.compile(r'^#pragma\s+kitty_include_shader\s+<(.+?)>', re.MULTILINE)
         self.vertex_name = vertex_name or f'{name}_vertex.glsl'
@@ -58,7 +60,7 @@ class Program:
         self.vertex_sources = self.original_vertex_sources
         self.fragment_sources = self.original_fragment_sources
 
-    def _load_sources(self, name: str, seen: Set[str], level: int = 0) -> Iterator[str]:
+    def _load_sources(self, name: str, seen: set[str], level: int = 0) -> Iterator[str]:
         if level == 0:
             yield f'#version {GLSL_VERSION}\n'
         if name in seen:
@@ -128,9 +130,14 @@ class MultiReplacer:
 null_replacer = MultiReplacer()
 
 
-class LoadShaderPrograms:
+class TextFgOverrideThreshold(NamedTuple):
+    value: float = 0
+    unit: Literal['%', 'ratio'] = '%'
+    scaled_value: float = 0
 
-    text_fg_override_threshold: float = 0
+
+class LoadShaderPrograms:
+    text_fg_override_threshold: TextFgOverrideThreshold = TextFgOverrideThreshold()
     text_old_gamma: bool = False
     semi_transparent: bool = False
     cell_program_replacer: MultiReplacer = null_replacer
@@ -138,7 +145,10 @@ class LoadShaderPrograms:
     @property
     def needs_recompile(self) -> bool:
         opts = get_options()
-        return opts.text_fg_override_threshold != self.text_fg_override_threshold or (opts.text_composition_strategy == 'legacy') != self.text_old_gamma
+        return (
+            opts.text_fg_override_threshold != (self.text_fg_override_threshold.value, self.text_fg_override_threshold.unit)
+            or (opts.text_composition_strategy == 'legacy') != self.text_old_gamma
+        )
 
     def recompile_if_needed(self) -> None:
         if self.needs_recompile:
@@ -148,7 +158,16 @@ class LoadShaderPrograms:
         self.semi_transparent = semi_transparent
         opts = get_options()
         self.text_old_gamma = opts.text_composition_strategy == 'legacy'
-        self.text_fg_override_threshold = max(0, min(opts.text_fg_override_threshold, 100)) * 0.01
+
+        text_fg_override_threshold: float = opts.text_fg_override_threshold[0]
+        match opts.text_fg_override_threshold[1]:
+            case '%':
+                text_fg_override_threshold = max(0, min(text_fg_override_threshold, 100.0)) * 0.01
+            case 'ratio':
+                text_fg_override_threshold = max(0, min(text_fg_override_threshold, 21.0))
+        self.text_fg_override_threshold = TextFgOverrideThreshold(
+                opts.text_fg_override_threshold[0], opts.text_fg_override_threshold[1], text_fg_override_threshold)
+
         cell = program_for('cell')
         if self.cell_program_replacer is null_replacer:
             self.cell_program_replacer = MultiReplacer(
@@ -159,15 +178,15 @@ class LoadShaderPrograms:
                 MARK_SHIFT=MARK,
                 MARK_MASK=MARK_MASK,
                 DECORATION_MASK=DECORATION_MASK,
-                STRIKE_SPRITE_INDEX=NUM_UNDERLINE_STYLES + 1,
             )
 
         def resolve_cell_defines(which: str, src: str) -> str:
             r = self.cell_program_replacer.replacements
             r['WHICH_PHASE'] = f'PHASE_{which}'
             r['TRANSPARENT'] = '1' if semi_transparent else '0'
-            r['FG_OVERRIDE_THRESHOLD'] = str(self.text_fg_override_threshold)
-            r['FG_OVERRIDE'] = '1' if self.text_fg_override_threshold != 0. else '0'
+            r['DO_FG_OVERRIDE'] = '1' if self.text_fg_override_threshold.scaled_value else '0'
+            r['FG_OVERRIDE_ALGO'] = '1' if self.text_fg_override_threshold.unit == '%' else '2'
+            r['FG_OVERRIDE_THRESHOLD'] = str(self.text_fg_override_threshold.scaled_value)
             r['TEXT_NEW_GAMMA'] = '0' if self.text_old_gamma else '1'
             return self.cell_program_replacer(src)
 
@@ -199,6 +218,9 @@ class LoadShaderPrograms:
         program_for('bgimage').compile(BGIMAGE_PROGRAM, allow_recompile)
         program_for('tint').compile(TINT_PROGRAM, allow_recompile)
         init_cell_program()
+
+        program_for('trail').compile(TRAIL_PROGRAM, allow_recompile)
+        init_trail_program()
 
 
 load_shader_programs = LoadShaderPrograms()

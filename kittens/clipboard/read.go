@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -17,9 +18,6 @@ import (
 	"kitty/tools/tui/loop"
 	"kitty/tools/utils"
 	"kitty/tools/utils/images"
-
-	"golang.org/x/exp/maps"
-	"golang.org/x/exp/slices"
 )
 
 var _ = fmt.Print
@@ -205,7 +203,11 @@ func unescape_metadata_value(k, x string) (ans string) {
 
 func encode_bytes(metadata map[string]string, payload []byte) string {
 	ans := strings.Builder{}
-	ans.Grow(2048)
+	enc_payload := ""
+	if len(payload) > 0 {
+		enc_payload = base64.StdEncoding.EncodeToString(payload)
+	}
+	ans.Grow(2048 + len(enc_payload))
 	ans.WriteString("\x1b]")
 	ans.WriteString(OSC_NUMBER)
 	ans.WriteString(";")
@@ -219,7 +221,7 @@ func encode_bytes(metadata map[string]string, payload []byte) string {
 	}
 	if len(payload) > 0 {
 		ans.WriteString(";")
-		ans.WriteString(base64.StdEncoding.EncodeToString(payload))
+		ans.WriteString(enc_payload)
 	}
 	ans.WriteString("\x1b\\")
 	return ans.String()
@@ -284,7 +286,7 @@ func parse_aliases(raw []string) (map[string][]string, error) {
 }
 
 func run_get_loop(opts *Options, args []string) (err error) {
-	lp, err := loop.New(loop.NoAlternateScreen, loop.NoRestoreColors, loop.NoMouseTracking)
+	lp, err := loop.New(loop.NoAlternateScreen, loop.NoRestoreColors, loop.NoMouseTracking, loop.NoInBandResizeNotifications)
 	if err != nil {
 		return err
 	}
@@ -365,7 +367,7 @@ func run_get_loop(opts *Options, args []string) (err error) {
 					}
 				}
 				if len(requested_mimes) > 0 {
-					lp.QueueWriteString(encode(basic_metadata, strings.Join(maps.Keys(requested_mimes), " ")))
+					lp.QueueWriteString(encode(basic_metadata, strings.Join(utils.Keys(requested_mimes), " ")))
 				} else {
 					lp.Quit(0)
 				}

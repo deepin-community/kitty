@@ -1,3 +1,108 @@
+kitty (0.41.1-2+deb13u2) trixie-security; urgency=medium
+
+  * Re-diff 0016-CVE-2026-33633 patch
+  * Fixing following CVEs: (Closes: #1139898)
+    - CVE-2026-42850
+    - CVE-2026-42851
+    - CVE-2026-54055
+    - CVE-2026-54057
+
+ -- Nilesh Patra <nilesh@debian.org>  Sat, 13 Jun 2026 22:50:48 +0530
+
+kitty (0.41.1-2+deb13u1) trixie-security; urgency=medium
+
+  * Add patches to fix CVE-2026-33642 and CVE-2026-33633
+    Closes: #1137210
+
+ -- Nilesh Patra <nilesh@debian.org>  Sat, 23 May 2026 00:54:52 +0530
+
+kitty (0.41.1-2) unstable; urgency=medium
+
+  * Backport upstream patch to fixup FTBFS on s390x
+  * Update patch to avoid privacy breach
+
+ -- Nilesh Patra <nilesh@debian.org>  Thu, 05 Jun 2025 20:39:21 +0530
+
+kitty (0.41.1-1) unstable; urgency=medium
+
+  * New upstream version 0.41.1 (Closes: #1103691)
+    + Addresses: CVE-2025-43929
+  * Refresh patches
+  * Add -tags testing to dh_auto_test so go:build testing files get picked up
+
+ -- Nilesh Patra <nilesh@debian.org>  Sat, 26 Apr 2025 12:17:24 +0530
+
+kitty (0.40.0-1) unstable; urgency=medium
+
+  * New upstream version 0.40.0
+  * Revert move to vendored fork of imaging, use original disintegration/imaging
+  * Update my maintenance email
+  * Refresh patches
+  * Add libcairo2-dev to Build-Depends
+  * Patch to use disintegration/imaging
+  * d/copyright: Replace FSF address with URL in LGPL-2.1+ stanza
+  * Bump Standards-Version to 4.7.2
+
+ -- Maytham Alsudany <maytham@debian.org>  Mon, 17 Mar 2025 15:22:06 +0800
+
+kitty (0.39.1-1) unstable; urgency=medium
+
+  * New upstream version 0.39.1
+  * Get rid of a patch for removing install
+    instructions, address it in d/clean
+  * Refresh patches
+
+ -- Nilesh Patra <nilesh@debian.org>  Sun, 16 Feb 2025 15:52:43 +0530
+
+kitty (0.39.0-1) unstable; urgency=medium
+
+  * New upstream version 0.39.0
+
+ -- Maytham Alsudany <maytha8thedev@gmail.com>  Sat, 18 Jan 2025 21:07:50 +0800
+
+kitty (0.38.1-1) unstable; urgency=medium
+
+  * New upstream version 0.38.1
+
+ -- Maytham Alsudany <maytha8thedev@gmail.com>  Sat, 04 Jan 2025 15:23:42 +0800
+
+kitty (0.37.0-1) unstable; urgency=medium
+
+  * New upstream version 0.37.0 (Refresh patches)
+
+ -- Nilesh Patra <nilesh@debian.org>  Sun, 24 Nov 2024 11:39:37 +0530
+
+kitty (0.36.4-3) unstable; urgency=medium
+
+  * Avoid raising exception on missing fonts on CI
+  * Add patch to use dbus_try_get_local_machine_id (Closes: #1085337)
+
+ -- Nilesh Patra <nilesh@debian.org>  Fri, 18 Oct 2024 22:22:19 +0530
+
+kitty (0.36.4-2) unstable; urgency=medium
+
+  [ Guillem Jover ]
+  * Do not hardcode gopsutil v3 (Closes: #1083118)
+
+ -- Nilesh Patra <nilesh@debian.org>  Wed, 02 Oct 2024 16:04:06 +0530
+
+kitty (0.36.4-1) unstable; urgency=medium
+
+  * New upstream version 0.36.4 (Refresh patch)
+
+ -- Nilesh Patra <nilesh@debian.org>  Sat, 28 Sep 2024 12:17:37 +0530
+
+kitty (0.36.1-1) unstable; urgency=medium
+
+  * New upstream version 0.36.1
+   + Update copyright and patches
+  * Embed NERD fonts since it is not currently available in Debian
+  * Move all external stuff to debian/external
+  * Update debian/source/include-binaries to allow vendoring ttf file
+  * Remove uthash from copyright (no longer in upstream source)
+
+ -- Nilesh Patra <nilesh@debian.org>  Sat, 24 Aug 2024 14:56:47 +0530
+
 kitty (0.35.2-1) unstable; urgency=medium
 
   * New upstream version 0.35.2 (Closes: #1074216)

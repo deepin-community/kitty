@@ -2,7 +2,7 @@
 # License: GPLv3 Copyright: 2020, Kovid Goyal <kovid at kovidgoyal.net>
 
 
-from typing import TYPE_CHECKING, Dict, Optional
+from typing import TYPE_CHECKING
 
 from kitty.cli_stub import LaunchCLIOptions
 from kitty.launch import launch as do_launch
@@ -20,6 +20,8 @@ class Launch(RemoteCommand):
     protocol_spec = __doc__ = '''
     args+/list.str: The command line to run in the new window, as a list, use an empty list to run the default shell
     match/str: The tab to open the new window in
+    next_to/str: The window next to which to create the new window or empty string to use active window
+    source_window/str: The window to use as source for data or empty string to use active window
     window_title/str: Title for the new window
     cwd/str: Working directory for the new window
     env/list.str: List of environment variables of the form NAME=VALUE
@@ -50,6 +52,7 @@ class Launch(RemoteCommand):
     os_window_state/choices.normal.fullscreen.maximized.minimized: The initial state for OS Window
     color/list.str: list of color specifications such as foreground=red
     watcher/list.str: list of paths to watcher files
+    bias/float: The bias with which to create the new window in the current layout
     '''
 
     short_desc = 'Run an arbitrary process in a new window/tab'
@@ -79,7 +82,7 @@ instead of the active tab
             ans[attr] = val
         return ans
 
-    def response_from_kitty(self, boss: Boss, window: Optional[Window], payload_get: PayloadGetType) -> ResponseType:
+    def response_from_kitty(self, boss: Boss, window: Window | None, payload_get: PayloadGetType) -> ResponseType:
         default_opts = parse_launch_args()[0]
         opts = LaunchCLIOptions()
         for key, default_value in default_opts.__dict__.items():
@@ -91,7 +94,7 @@ instead of the active tab
             setattr(opts, key, val)
         ceval = payload_get('copy_env')
         opts.copy_env = False
-        base_env: Optional[Dict[str, str]] = None
+        base_env: dict[str, str] | None = None
         if ceval:
             if isinstance(ceval, list):
                 base_env = {}

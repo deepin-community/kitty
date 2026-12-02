@@ -8,28 +8,44 @@
 
 #include "data-types.h"
 
-void free_glyph_cache_global_resources(void);
-
-#define SpritePositionHead \
-    bool rendered, colored; \
-    sprite_index x, y, z; \
-
-typedef struct SpritePosition {
-    SpritePositionHead
+typedef union SpritePosition {
+    struct {
+        sprite_index idx : sizeof(sprite_index) * 8;
+        bool rendered : 1;
+        bool colored : 1;
+        uint32_t : 30;
+    };
+    uint64_t val;
 } SpritePosition;
+static_assert(sizeof(SpritePosition) == sizeof(uint64_t), "Fix ordering of SpritePosition");
 
+typedef struct {int x;} *SPRITE_POSITION_MAP_HANDLE;
 
-void free_sprite_position_hash_table(SpritePosition **head);
+SPRITE_POSITION_MAP_HANDLE
+create_sprite_position_hash_table(void);
+void
+free_sprite_position_hash_table(SPRITE_POSITION_MAP_HANDLE *handle);
 SpritePosition*
-find_or_create_sprite_position(SpritePosition **head, glyph_index *glyphs, glyph_index count, glyph_index ligature_index, glyph_index cell_count, bool *created);
+find_or_create_sprite_position(SPRITE_POSITION_MAP_HANDLE map, glyph_index *glyphs, glyph_index count, glyph_index ligature_index, glyph_index cell_count, uint8_t scale, uint8_t subscale, uint8_t multicell_y, uint8_t vertical_align, bool *created);
 
-#define GlyphPropertiesHead \
-    uint8_t data;
 
-typedef struct GlyphProperties {
-    GlyphPropertiesHead
+typedef union GlyphProperties {
+    struct {
+        uint8_t special_set : 1;
+        uint8_t special_val : 1;
+        uint8_t empty_set : 1;
+        uint8_t empty_val : 1;
+    };
+    uint8_t val;
 } GlyphProperties;
 
-void free_glyph_properties_hash_table(GlyphProperties **head);
-GlyphProperties*
-find_or_create_glyph_properties(GlyphProperties **head, unsigned glyph);
+typedef struct {int x;} *GLYPH_PROPERTIES_MAP_HANDLE;
+
+GLYPH_PROPERTIES_MAP_HANDLE
+create_glyph_properties_hash_table(void);
+
+void free_glyph_properties_hash_table(GLYPH_PROPERTIES_MAP_HANDLE *handle);
+GlyphProperties
+find_glyph_properties(GLYPH_PROPERTIES_MAP_HANDLE map, glyph_index glyph);
+bool
+set_glyph_properties(GLYPH_PROPERTIES_MAP_HANDLE map, glyph_index glyph, GlyphProperties val);

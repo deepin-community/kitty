@@ -23,9 +23,25 @@ these characters are followed by a space or en-space (U+2002) in which case
 kitty makes use of the extra cell to render them in two cells. This behavior
 can be turned off for specific symbols using :opt:`narrow_symbols`.
 
+As of version 0.40 kitty has innovated a :doc:`new protocol
+<text-sizing-protocol>` that allows programs running in the terminal to control
+how many cells a character is rendered in thereby solving the issue of
+character width once and for all.
+
+Similarly, some monospaced font families are buggy and have bold or italic
+faces that have characters wider than the width of the normal face, these
+will also result in clipping. Such issues should be reported to the font
+developer. Monospaced font families must have all their characters rendered
+within a fixed width across all faces of the font, otherwise they aren't really
+monospaced.
+
 
 Using a color theme with a background color does not work well in vim?
 -----------------------------------------------------------------------
+
+First, be sure to `use a color scheme in vim <https://github.com/kovidgoyal/kitty/discussions/8196#discussioncomment-11739991>`__
+instead of relying on the terminal theme. Otherwise, background and text selection colours
+may be difficult to read.
 
 Sadly, vim has very poor out-of-the-box detection for modern terminal features.
 Furthermore, it `recently broke detection even more <https://github.com/vim/vim/issues/11729>`__.
@@ -257,27 +273,30 @@ fonts to be freely resizable, so it does not support bitmapped fonts.
 .. note::
    If you are trying to use a font patched with `Nerd Fonts
    <https://nerdfonts.com/>`__ symbols, don't do that as patching destroys
-   fonts. There is no need, simply install the standalone ``Symbols Nerd Font Mono``
-   (the file :file:`NerdFontsSymbolsOnly.zip` from the `Nerd Fonts releases page
-   <https://github.com/ryanoasis/nerd-fonts/releases>`__). kitty should pick up
-   symbols from it automatically, and you can tell it to do so explicitly in
-   case it doesn't with the :opt:`symbol_map` directive::
+   fonts. There is no need, kitty has a builtin NERD font and will use it for
+   symbols not found in any other font on your system.
+   If you have patched fonts on your system they might be used instead for NERD
+   symbols, so to force kitty to use the pure NERD font for NERD symbols,
+   add the following line to :file:`kitty.conf`::
 
-        # Nerd Fonts v3.1.0
+        # Nerd Fonts v3.3.0
 
-        symbol_map U+e000-U+e00a,U+ea60-U+ebeb,U+e0a0-U+e0c8,U+e0ca,U+e0cc-U+e0d4,U+e200-U+e2a9,U+e300-U+e3e3,U+e5fa-U+e6b1,U+e700-U+e7c5,U+f000-U+f2e0,U+f300-U+f372,U+f400-U+f532,U+f0001-U+f1af0 Symbols Nerd Font Mono
+        symbol_map U+e000-U+e00a,U+ea60-U+ebeb,U+e0a0-U+e0c8,U+e0ca,U+e0cc-U+e0d7,U+e200-U+e2a9,U+e300-U+e3e3,U+e5fa-U+e6b7,U+e700-U+e8ef,U+ed00-U+efc1,U+f000-U+f2ff,U+f000-U+f2e0,U+f300-U+f381,U+f400-U+f533,U+f0001-U+f1af0 Symbols Nerd Font Mono
 
    Those Unicode symbols not in the `Unicode private use areas
    <https://en.wikipedia.org/wiki/Private_Use_Areas>`__ are
    not included.
 
-If your font is not listed in ``kitty +list-fonts`` it means that it is not
+If your font is not listed in ``kitten choose-fonts`` it means that it is not
 monospace or is a bitmapped font. On Linux you can list all monospace fonts
 with::
 
     fc-list : family spacing outline scalable | grep -e spacing=100 -e spacing=90 | grep -e outline=True | grep -e scalable=True
 
-Note that the spacing property is calculated by fontconfig based on actual glyph
+On macOS, you can open *Font Book* and look in the :guilabel:`Fixed width`
+collection to see all monospaced fonts on your system.
+
+Note that **on Linux**, the spacing property is calculated by fontconfig based on actual glyph
 widths in the font. If for some reason fontconfig concludes your favorite
 monospace font does not have ``spacing=100`` you can override it by using the
 following :file:`~/.config/fontconfig/fonts.conf`::
@@ -300,7 +319,7 @@ command to rebuild your fontconfig cache::
 
     fc-cache -r
 
-Then, the font will be available in ``kitty +list-fonts``.
+Then, the font will be available in ``kitten choose-fonts``.
 
 
 How can I assign a single global shortcut to bring up the kitty terminal?
@@ -315,8 +334,9 @@ see :iss:`here <45>`.
 I do not like the kitty icon!
 -------------------------------
 
-There are many alternate icons available, click on an icon to visit its
-homepage:
+The kitty icon was created as tribute to my cat of nine years who passed away,
+as such it is not going to change. However, if you do not like it, there are
+many alternate icons available, click on an icon to visit its homepage:
 
 .. image:: https://github.com/k0nserv/kitty-icon/raw/main/kitty.iconset/icon_256x256.png
    :target: https://github.com/k0nserv/kitty-icon
@@ -342,6 +362,10 @@ homepage:
    :target: https://github.com/samholmes/whiskers
    :width: 256
 
+.. image:: https://github.com/user-attachments/assets/a37d7830-4a8c-45a8-988a-3e98a41ea541
+   :target: https://github.com/diegobit/kitty-icon
+   :width: 256
+
 .. image:: https://github.com/eccentric-j/eccentric-icons/raw/main/icons/kitty-terminal/2d/kitty-preview.png
    :target: https://github.com/eccentric-j/eccentric-icons
    :width: 256
@@ -354,9 +378,19 @@ homepage:
    :target: https://github.com/sodapopcan/kitty-icon
    :width: 256
 
-On macOS and X11 you can put :file:`kitty.app.icns` (macOS only) or :file:`kitty.app.png` in the
+.. image:: https://github.com/sfsam/some_icons/raw/main/kitty.app.iconset/icon_128x128@2x.png
+   :target: https://github.com/sfsam/some_icons
+   :width: 256
+
+.. image:: https://github.com/igrmk/twiskers/raw/main/icon/twiskers.svg
+   :target: https://github.com/igrmk/twiskers
+   :width: 256
+
+You can put :file:`kitty.app.icns` (macOS only) or :file:`kitty.app.png` in the
 :ref:`kitty configuration directory <confloc>`, and this icon will be applied
-automatically at startup. On X11, this will set the icon for kitty windows.
+automatically at startup. On X11 and Wayland, this will set the icon for kitty windows.
+Note that not all Wayland compositors support the `protocol needed <https://wayland.app/protocols/xdg-toplevel-icon-v1>`__
+for changing window icons.
 
 Unfortunately, on macOS, Apple's Dock does not change its cached icon so the
 custom icon will revert when kitty is quit. Run the following to force the Dock
@@ -395,9 +429,11 @@ This is accomplished by using ``map`` with :ac:`send_key` in :file:`kitty.conf`.
 For example::
 
     map alt+s send_key ctrl+s
+    map ctrl+alt+2 combine : send_key ctrl+c : send_key h : send_key a
 
 This causes the program running in kitty to receive the :kbd:`ctrl+s` key when
-you press the :kbd:`alt+s` key. To see this in action, run::
+you press the :kbd:`alt+s` key and several keystrokes when you press
+:kbd:`ctrl+alt+2`. To see this in action, run::
 
     kitten show-key -m kitty
 

@@ -1,38 +1,26 @@
 #!/usr/bin/env python
 # License: GPL v3 Copyright: 2016, Kovid Goyal <kovid at kovidgoyal.net>
 
-import atexit
-import errno
 import fcntl
 import math
 import os
 import re
 import string
 import sys
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from functools import lru_cache
+from re import Match, Pattern
 from typing import (
     TYPE_CHECKING,
     Any,
-    Callable,
-    Dict,
-    Generator,
-    Iterable,
-    Iterator,
-    List,
-    Mapping,
-    Match,
+    BinaryIO,
     NamedTuple,
     Optional,
-    Pattern,
-    Sequence,
-    Tuple,
-    Union,
     cast,
 )
 
 from .constants import (
-    appname,
     clear_handled_signals,
     config_dir,
     is_macos,
@@ -44,9 +32,8 @@ from .constants import (
 )
 from .fast_data_types import WINDOW_FULLSCREEN, WINDOW_MAXIMIZED, WINDOW_MINIMIZED, WINDOW_NORMAL, Color, Shlex, get_options, monotonic, open_tty
 from .fast_data_types import timed_debug_print as _timed_debug_print
-from .rgb import to_color
 from .types import run_once
-from .typing import AddressFamily, PopenType, Socket, StartupCtx
+from .typing import AddressFamily, PopenType, StartupCtx
 
 if TYPE_CHECKING:
     import tarfile
@@ -110,7 +97,7 @@ def kitty_ansi_sanitizer_pat() -> 're.Pattern[str]':
     return re.compile(r'\x1b(?:\[[0-9;:]*?m|\].*?\x1b\\)')
 
 
-def platform_window_id(os_window_id: int) -> Optional[int]:
+def platform_window_id(os_window_id: int) -> int | None:
     if is_macos:
         from .fast_data_types import cocoa_window_id
         with suppress(Exception):
@@ -164,26 +151,6 @@ def color_from_int(val: int) -> Color:
     return Color((val >> 16) & 0xFF, (val >> 8) & 0xFF, val & 0xFF)
 
 
-def parse_color_set(raw: str) -> Generator[Tuple[int, Optional[int]], None, None]:
-    parts = raw.split(';')
-    lp = len(parts)
-    if lp % 2 != 0:
-        return
-    for c_, spec in [parts[i:i + 2] for i in range(0, len(parts), 2)]:
-        try:
-            c = int(c_)
-            if c < 0 or c > 255:
-                continue
-            if spec == '?':
-                yield c, None
-            else:
-                q = to_color(spec)
-                if q is not None:
-                    yield c, int(q) & 0xffffff
-        except Exception:
-            continue
-
-
 class ScreenSize(NamedTuple):
     rows: int
     cols: int
@@ -209,9 +176,9 @@ def read_screen_size(fd: int = -1) -> ScreenSize:
 class ScreenSizeGetter:
     changed = True
     Size = ScreenSize
-    ans: Optional[ScreenSize] = None
+    ans: ScreenSize | None = None
 
-    def __init__(self, fd: Optional[int]):
+    def __init__(self, fd: int | None):
         if fd is None:
             fd = sys.stdout.fileno()
         self.fd = fd
@@ -224,11 +191,11 @@ class ScreenSizeGetter:
 
 
 @lru_cache(maxsize=64, typed=True)
-def screen_size_function(fd: Optional[int] = None) -> ScreenSizeGetter:
+def screen_size_function(fd: int | None = None) -> ScreenSizeGetter:
     return ScreenSizeGetter(fd)
 
 
-def fit_image(width: int, height: int, pwidth: int, pheight: int) -> Tuple[int, int]:
+def fit_image(width: int, height: int, pwidth: int, pheight: int) -> tuple[int, int]:
     from math import floor
     if height > pheight:
         corrf = pheight / float(height)
@@ -257,7 +224,7 @@ def base64_encode(
     return ans
 
 
-def command_for_open(program: Union[str, List[str]] = 'default') -> List[str]:
+def command_for_open(program: str | list[str] = 'default') -> list[str]:
     if isinstance(program, str):
         from .conf.utils import to_cmdline
         program = to_cmdline(program)
@@ -268,8 +235,8 @@ def command_for_open(program: Union[str, List[str]] = 'default') -> List[str]:
     return cmd
 
 
-def open_cmd(cmd: Union[Iterable[str], List[str]], arg: Union[None, Iterable[str], str] = None,
-             cwd: Optional[str] = None, extra_env: Optional[Dict[str, str]] = None) -> 'PopenType[bytes]':
+def open_cmd(cmd: Iterable[str] | list[str], arg: None | Iterable[str] | str = None,
+             cwd: str | None = None, extra_env: dict[str, str] | None = None) -> 'PopenType[bytes]':
     import subprocess
     if arg is not None:
         cmd = list(cmd)
@@ -277,7 +244,7 @@ def open_cmd(cmd: Union[Iterable[str], List[str]], arg: Union[None, Iterable[str
             cmd.append(arg)
         else:
             cmd.extend(arg)
-    env: Optional[Dict[str, str]] = None
+    env: dict[str, str] | None = None
     if extra_env:
         env = os.environ.copy()
         env.update(extra_env)
@@ -286,7 +253,7 @@ def open_cmd(cmd: Union[Iterable[str], List[str]], arg: Union[None, Iterable[str
         preexec_fn=clear_handled_signals, env=env)
 
 
-def open_url(url: str, program: Union[str, List[str]] = 'default', cwd: Optional[str] = None, extra_env: Optional[Dict[str, str]] = None) -> 'PopenType[bytes]':
+def open_url(url: str, program: str | list[str] = 'default', cwd: str | None = None, extra_env: dict[str, str] | None = None) -> 'PopenType[bytes]':
     return open_cmd(command_for_open(program), url, cwd=cwd, extra_env=extra_env)
 
 
@@ -302,7 +269,7 @@ def detach(fork: bool = True, setsid: bool = True, redirect: bool = True) -> Non
         redirect_std_streams(os.devnull)
 
 
-def init_startup_notification_x11(window_handle: int, startup_id: Optional[str] = None) -> Optional['StartupCtx']:
+def init_startup_notification_x11(window_handle: int, startup_id: str | None = None) -> Optional['StartupCtx']:
     # https://specifications.freedesktop.org/startup-notification-spec/startup-notification-latest.txt
     from kitty.fast_data_types import init_x11_startup_notification
     sid = startup_id or os.environ.pop('DESKTOP_STARTUP_ID', None)  # ensure child processes don't get this env var
@@ -320,7 +287,7 @@ def end_startup_notification_x11(ctx: 'StartupCtx') -> None:
     end_x11_startup_notification(ctx)
 
 
-def init_startup_notification(window_handle: Optional[int], startup_id: Optional[str] = None) -> Optional['StartupCtx']:
+def init_startup_notification(window_handle: int | None, startup_id: str | None = None) -> Optional['StartupCtx']:
     if is_macos or is_wayland():
         return None
     if window_handle is None:
@@ -355,7 +322,11 @@ def end_startup_notification(ctx: Optional['StartupCtx']) -> None:
 
 class startup_notification_handler:
 
-    def __init__(self, do_notify: bool = True, startup_id: Optional[str] = None, extra_callback: Optional[Callable[[int], None]] = None):
+    # WARNING: This only works on X11 on other platforms extra_callback will be called
+    # after the window is shown, not before, as they do not do two stage window
+    # creation.
+
+    def __init__(self, do_notify: bool = True, startup_id: str | None = None, extra_callback: Callable[[int], None] | None = None):
         self.do_notify = do_notify
         self.startup_id = startup_id
         self.extra_callback = extra_callback
@@ -376,17 +347,6 @@ class startup_notification_handler:
             end_startup_notification(self.ctx)
 
 
-def remove_socket_file(s: 'Socket', path: Optional[str] = None, is_dir: Optional[Callable[[str], None]] = None) -> None:
-    with suppress(OSError):
-        s.close()
-    if path:
-        with suppress(OSError):
-            if is_dir:
-                is_dir(path)
-            else:
-                os.unlink(path)
-
-
 def unix_socket_directories() -> Iterator[str]:
     import tempfile
     home = os.path.expanduser('~')
@@ -394,6 +354,9 @@ def unix_socket_directories() -> Iterator[str]:
     if is_macos:
         from .fast_data_types import user_cache_dir
         candidates = [user_cache_dir(), '/Library/Caches']
+    else:
+        if os.environ.get('XDG_RUNTIME_DIR'):
+            candidates.insert(0, os.environ['XDG_RUNTIME_DIR'])
     for loc in candidates:
         if os.access(loc, os.W_OK | os.R_OK | os.X_OK):
             yield loc
@@ -406,104 +369,14 @@ def unix_socket_paths(name: str, ext: str = '.lock') -> Generator[str, None, Non
         yield os.path.join(loc, filename)
 
 
-def random_unix_socket() -> 'Socket':
-    import shutil
-    import socket
-    import stat
-    import tempfile
-
-    from kitty.fast_data_types import random_unix_socket as rus
-    try:
-        fd = rus()
-    except OSError:
-        for path in unix_socket_directories():
-            ans = socket.socket(family=socket.AF_UNIX, type=socket.SOCK_STREAM, proto=0)
-            tdir = tempfile.mkdtemp(prefix='.kitty-', dir=path)
-            atexit.register(remove_socket_file, ans, tdir, shutil.rmtree)
-            path = os.path.join(tdir, 's')
-            ans.bind(path)
-            os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
-            break
-    else:
-        ans = socket.socket(family=socket.AF_UNIX, type=socket.SOCK_STREAM, proto=0, fileno=fd)
-    ans.set_inheritable(False)
-    ans.setblocking(False)
-    return ans
-
-
-def single_instance_unix(name: str) -> bool:
-    import socket
-    for path in unix_socket_paths(name):
-        socket_path = path.rpartition('.')[0] + '.sock'
-        fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_CLOEXEC)
-        try:
-            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as err:
-            if err.errno in (errno.EAGAIN, errno.EACCES):
-                # Client
-                s = socket.socket(family=socket.AF_UNIX)
-                s.connect(socket_path)
-                single_instance.socket = s
-                return False
-            raise
-        s = socket.socket(family=socket.AF_UNIX)
-        try:
-            s.bind(socket_path)
-        except OSError as err:
-            if err.errno in (errno.EADDRINUSE, errno.EEXIST):
-                os.unlink(socket_path)
-                s.bind(socket_path)
-            else:
-                raise
-        single_instance.socket = s  # prevent garbage collection from closing the socket
-        atexit.register(remove_socket_file, s, socket_path)
-        s.listen()
-        s.set_inheritable(False)
-        return True
-    return False
-
-
-class SingleInstance:
-
-    socket: Optional['Socket'] = None
-
-    def __call__(self, group_id: Optional[str] = None) -> bool:
-        import socket
-        name = f'{appname}-ipc-{os.geteuid()}'
-        if group_id:
-            name += f'-{group_id}'
-
-        s = socket.socket(family=socket.AF_UNIX)
-        # First try with abstract UDS
-        addr = '\0' + name
-        try:
-            s.bind(addr)
-        except OSError as err:
-            if err.errno == errno.ENOENT:
-                return single_instance_unix(name)
-            if err.errno == errno.EADDRINUSE:
-                s.connect(addr)
-                self.socket = s
-                return False
-            raise
-        s.listen()
-        self.socket = s  # prevent garbage collection from closing the socket
-        s.set_inheritable(False)
-        atexit.register(remove_socket_file, s)
-        return True
-
-
-single_instance = SingleInstance()
-
-
-def parse_address_spec(spec: str) -> Tuple[AddressFamily, Union[Tuple[str, int], str], Optional[str]]:
+def parse_address_spec(spec: str) -> tuple[AddressFamily, tuple[str, int] | str, str | None]:
     import socket
     try:
         protocol, rest = spec.split(':', 1)
     except ValueError:
         raise ValueError(f'Invalid listen-on value: {spec} must be of the form protocol:address')
     socket_path = None
-    address: Union[str, Tuple[str, int]] = ''
+    address: str | tuple[str, int] = ''
     if protocol == 'unix':
         family = socket.AF_UNIX
         address = rest
@@ -513,7 +386,14 @@ def parse_address_spec(spec: str) -> Tuple[AddressFamily, Union[Tuple[str, int],
             socket_path = address
     elif protocol in ('tcp', 'tcp6'):
         family = socket.AF_INET if protocol == 'tcp' else socket.AF_INET6
-        host, port = rest.rsplit(':', 1)
+        if rest.startswith('['):  # ]
+            host = rest[1:]
+            host, sep, leftover = host.rpartition(']')
+            _, port = leftover.rsplit(':', 1)
+            if ':' in host and protocol == 'tcp':
+                family = socket.AF_INET6
+        else:
+            host, port = rest.rsplit(':', 1)
         address = host, int(port)
     else:
         raise ValueError(f'Unknown protocol in listen-on value: {spec}')
@@ -527,7 +407,7 @@ def parse_os_window_state(state: str) -> int:
     }[state]
 
 
-def write_all(fd: int, data: Union[str, bytes], block_until_written: bool = True) -> None:
+def write_all(fd: int, data: str | bytes, block_until_written: bool = True) -> None:
     if isinstance(data, str):
         data = data.encode('utf-8')
     mvd = memoryview(data)
@@ -566,7 +446,7 @@ class TTYIO:
     def read(self, limit: int) -> bytes:
         return os.read(self.tty_fd, limit)
 
-    def send(self, data: Union[str, bytes, Iterable[Union[str, bytes]]]) -> None:
+    def send(self, data: str | bytes | Iterable[str | bytes]) -> None:
         if isinstance(data, (str, bytes)):
             write_all(self.tty_fd, data)
         else:
@@ -584,7 +464,7 @@ class TTYIO:
                 break
 
 
-def set_echo(fd: int = -1, on: bool = False) -> Tuple[int, List[Union[int, List[Union[bytes, int]]]]]:
+def set_echo(fd: int = -1, on: bool = False) -> tuple[int, list[int | list[bytes | int]]]:
     import termios
     if fd < 0:
         fd = sys.stdin.fileno()
@@ -608,12 +488,12 @@ def no_echo(fd: int = -1) -> Iterator[None]:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
-def natsort_ints(iterable: Iterable[str]) -> List[str]:
+def natsort_ints(iterable: Iterable[str]) -> list[str]:
 
-    def convert(text: str) -> Union[int, str]:
+    def convert(text: str) -> int | str:
         return int(text) if text.isdigit() else text
 
-    def alphanum_key(key: str) -> Tuple[Union[int, str], ...]:
+    def alphanum_key(key: str) -> tuple[int | str, ...]:
         return tuple(map(convert, re.split(r'(\d+)', key)))
 
     return sorted(iterable, key=alphanum_key)
@@ -627,7 +507,7 @@ def get_hostname(fallback: str = '') -> str:
         return fallback
 
 
-def resolve_editor_cmd(editor: str, shell_env: Mapping[str, str]) -> Optional[str]:
+def resolve_editor_cmd(editor: str, shell_env: Mapping[str, str]) -> str | None:
     import shlex
     editor_cmd = list(shlex_split(editor))
     editor_exe = (editor_cmd or ('',))[0]
@@ -652,7 +532,7 @@ def resolve_editor_cmd(editor: str, shell_env: Mapping[str, str]) -> Optional[st
     return None
 
 
-def get_editor_from_env(env: Mapping[str, str]) -> Optional[str]:
+def get_editor_from_env(env: Mapping[str, str]) -> str | None:
     for var in ('VISUAL', 'EDITOR'):
         editor = env.get(var)
         if editor:
@@ -662,7 +542,7 @@ def get_editor_from_env(env: Mapping[str, str]) -> Optional[str]:
     return None
 
 
-def get_editor_from_env_vars(opts: Optional[Options] = None) -> List[str]:
+def get_editor_from_env_vars(opts: Options | None = None) -> list[str]:
     editor = get_editor_from_env(os.environ)
     if not editor:
         shell_env = read_shell_environment(opts)
@@ -676,7 +556,7 @@ def get_editor_from_env_vars(opts: Optional[Options] = None) -> List[str]:
     return list(shlex_split(ans))
 
 
-def get_editor(opts: Optional[Options] = None, path_to_edit: str = '', line_number: int = 0) -> List[str]:
+def get_editor(opts: Options | None = None, path_to_edit: str = '', line_number: int = 0) -> list[str]:
     if opts is None:
         try:
             opts = get_options()
@@ -705,7 +585,7 @@ def is_path_in_temp_dir(path: str) -> bool:
     if not path:
         return False
 
-    def abspath(x: Optional[str]) -> str:
+    def abspath(x: str | None) -> str:
         if x:
             x = os.path.abspath(os.path.realpath(x))
         return x or ''
@@ -739,7 +619,7 @@ def is_ok_to_read_image_file(path: str, fd: int) -> bool:
     return stat.S_ISREG(fd_stat.st_mode)
 
 
-def resolve_abs_or_config_path(path: str, env: Optional[Mapping[str, str]] = None, conf_dir: Optional[str] = None) -> str:
+def resolve_abs_or_config_path(path: str, env: Mapping[str, str] | None = None, conf_dir: str | None = None) -> str:
     path = os.path.expanduser(path)
     path = expandvars(path, env or {})
     if not os.path.isabs(path):
@@ -748,7 +628,7 @@ def resolve_abs_or_config_path(path: str, env: Optional[Mapping[str, str]] = Non
 
 
 def resolve_custom_file(path: str) -> str:
-    opts: Optional[Options] = None
+    opts: Options | None = None
     with suppress(RuntimeError):
         opts = get_options()
     return resolve_abs_or_config_path(path, opts.env if opts else {})
@@ -762,7 +642,7 @@ def func_name(f: Any) -> str:
     return str(f)
 
 
-def resolved_shell(opts: Optional[Options] = None) -> List[str]:
+def resolved_shell(opts: Options | None = None) -> list[str]:
     q: str = getattr(opts, 'shell', '.')
     if q == '.':
         ans = [shell_path]
@@ -784,7 +664,7 @@ def resolved_shell(opts: Optional[Options] = None) -> List[str]:
 
 
 @run_once
-def system_paths_on_macos() -> Tuple[str, ...]:
+def system_paths_on_macos() -> tuple[str, ...]:
     entries, seen = [], set()
 
     def add_from_file(x: str) -> None:
@@ -809,12 +689,12 @@ def system_paths_on_macos() -> Tuple[str, ...]:
     return tuple(entries)
 
 
-def which(name: str, only_system: bool = False) -> Optional[str]:
+def which(name: str, only_system: bool = False) -> str | None:
     if os.sep in name:
         return name
     import shutil
 
-    opts: Optional[Options] = None
+    opts: Options | None = None
     with suppress(RuntimeError):
         opts = get_options()
 
@@ -866,8 +746,8 @@ def which(name: str, only_system: bool = False) -> Optional[str]:
     return None
 
 
-def read_shell_environment(opts: Optional[Options] = None) -> Dict[str, str]:
-    ans: Optional[Dict[str, str]] = getattr(read_shell_environment, 'ans', None)
+def read_shell_environment(opts: Options | None = None) -> dict[str, str]:
+    ans: dict[str, str] | None = getattr(read_shell_environment, 'ans', None)
     if ans is None:
         from .child import openpty
         ans = {}
@@ -893,7 +773,7 @@ def read_shell_environment(opts: Optional[Options] = None) -> Dict[str, str]:
             start_time = monotonic()
             while monotonic() - start_time < 1.5:
                 try:
-                    ret: Optional[int] = p.wait(0.01)
+                    ret: int | None = p.wait(0.01)
                 except subprocess.TimeoutExpired:
                     ret = None
                 with suppress(Exception):
@@ -950,14 +830,14 @@ def edit_config_file() -> None:
 class SSHConnectionData(NamedTuple):
     binary: str
     hostname: str
-    port: Optional[int] = None
+    port: int | None = None
     identity_file: str = ''
-    extra_args: Tuple[Tuple[str, str], ...] = ()
+    extra_args: tuple[tuple[str, str], ...] = ()
 
 
 def get_new_os_window_size(
     metrics: 'OSWindowSize', width: int, height: int, unit: str, incremental: bool = False, has_window_scaling: bool = True
-) -> Tuple[int, int]:
+) -> tuple[int, int]:
     if unit == 'cells':
         cw = metrics['cell_width']
         ch = metrics['cell_height']
@@ -1050,7 +930,7 @@ def cleanup_ssh_control_masters() -> None:
             os.remove(x)
 
 
-def path_from_osc7_url(url: Union[str, bytes]) -> str:
+def path_from_osc7_url(url: str | bytes) -> str:
     if isinstance(url, bytes):
         url = url.decode('utf-8')
     if url.startswith('kitty-shell-cwd://'):
@@ -1062,7 +942,7 @@ def path_from_osc7_url(url: Union[str, bytes]) -> str:
 
 
 @run_once
-def macos_version() -> Tuple[int, ...]:
+def macos_version() -> tuple[int, ...]:
     # platform.mac_ver does not work thanks to Apple's stupid "hardening", so just use sw_vers
     import subprocess
     try:
@@ -1105,7 +985,7 @@ def safer_fork() -> int:
     return pid
 
 
-def docs_url(which: str = '', local_docs_root: Optional[str] = '') -> str:
+def docs_url(which: str = '', local_docs_root: str | None = '') -> str:
     from urllib.parse import quote
 
     from .conf.types import resolve_ref
@@ -1186,7 +1066,7 @@ def is_png(path: str) -> bool:
     return False
 
 
-def cmdline_for_hold(cmd: Sequence[str] = (), opts: Optional['Options'] = None) -> List[str]:
+def cmdline_for_hold(cmd: Sequence[str] = (), opts: Optional['Options'] = None) -> list[str]:
     if opts is None:
         with suppress(RuntimeError):
             opts = get_options()
@@ -1199,14 +1079,14 @@ def cmdline_for_hold(cmd: Sequence[str] = (), opts: Optional['Options'] = None) 
     return [kitten_exe(), 'run-shell', f'--shell={shell}', f'--shell-integration={ksi}', '--env=KITTY_HOLD=1'] + list(cmd)
 
 
-def safe_mtime(path: str) -> Optional[float]:
+def safe_mtime(path: str) -> float | None:
     with suppress(OSError):
         return os.path.getmtime(path)
     return None
 
 
 @run_once
-def get_custom_window_icon() -> Union[Tuple[float, str], Tuple[None, None]]:
+def get_custom_window_icon() -> tuple[float, str] | tuple[None, None]:
     filenames = ['kitty.app.png']
     if is_macos:
         # On macOS, prefer icns to png.
@@ -1219,7 +1099,7 @@ def get_custom_window_icon() -> Union[Tuple[float, str], Tuple[None, None]]:
     return None, None
 
 
-def key_val_matcher(items: Iterable[Tuple[str, str]], key_pat: 're.Pattern[str]', val_pat: Optional['re.Pattern[str]']) -> bool:
+def key_val_matcher(items: Iterable[tuple[str, str]], key_pat: 're.Pattern[str]', val_pat: Optional['re.Pattern[str]']) -> bool:
     for key, val in items:
         if key_pat.search(key) is not None and (
                 val_pat is None or val_pat.search(val) is not None):
@@ -1229,15 +1109,35 @@ def key_val_matcher(items: Iterable[Tuple[str, str]], key_pat: 're.Pattern[str]'
 
 def shlex_split(text: str, allow_ansi_quoted_strings: bool = False) -> Iterator[str]:
     s = Shlex(text, allow_ansi_quoted_strings)
+    yielded = False
     while (q := s.next_word())[0] > -1:
         yield q[1]
+        yielded = True
+    if not yielded:
+        yield ''
 
 
-def shlex_split_with_positions(text: str, allow_ansi_quoted_strings: bool = False) -> Iterator[Tuple[int, str]]:
+def shlex_split_with_positions(text: str, allow_ansi_quoted_strings: bool = False) -> Iterator[tuple[int, str]]:
     s = Shlex(text, allow_ansi_quoted_strings)
+    yielded = False
     while (q := s.next_word())[0] > -1:
         yield q
+        yielded = True
+    if not yielded:
+        yield 0, ''
 
 
 def timed_debug_print(*a: Any, sep: str = ' ', end: str = '\n') -> None:
     _timed_debug_print(sep.join(map(str, a)) + end)
+
+
+def lock_file(f: BinaryIO) -> None:
+    if not f.writable():
+        raise ValueError('Cannot lock files not opened in writable mode')
+    fcntl.lockf(f, fcntl.LOCK_EX)
+
+
+def unlock_file(f: BinaryIO) -> None:
+    if not f.writable():
+        raise ValueError('Cannot unlock files not opened in writable mode')
+    fcntl.lockf(f, fcntl.LOCK_UN)

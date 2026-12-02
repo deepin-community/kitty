@@ -2,7 +2,6 @@
 # License: GPL v3 Copyright: 2018, Kovid Goyal <kovid at kovidgoyal.net>
 
 import sys
-from typing import List, Optional
 
 from kitty.conf.types import Definition
 from kitty.types import run_once
@@ -92,7 +91,8 @@ available or broken, using an alternate interpreter can be useful.
 
 opt('remote_dir', '.local/share/kitty-ssh-kitten', long_text='''
 The location on the remote host where the files needed for this kitten are
-installed. Relative paths are resolved with respect to :code:`$HOME`.
+installed. Relative paths are resolved with respect to :code:`$HOME`. Absolute
+paths have their leading / removed and so are also resolved with respect to $HOME.
 ''')
 
 opt('+copy', '', add_to_default=False, ctype='CopyInstruction', long_text=f'''
@@ -221,7 +221,7 @@ environment variable.
 egr()  # }}}
 
 
-def main(args: List[str]) -> Optional[str]:
+def main(args: list[str]) -> str | None:
     raise SystemExit('This should be run as kitten ssh')
 
 if __name__ == '__main__':

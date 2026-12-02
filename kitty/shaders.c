@@ -7,6 +7,7 @@
 
 #include "fonts.h"
 #include "gl.h"
+#include "cleanup.h"
 #include "colors.h"
 #include <stddef.h>
 #include "window_logo.h"
@@ -17,15 +18,19 @@
 #define BLEND_ONTO_OPAQUE_WITH_OPAQUE_OUTPUT  glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);  // blending onto opaque colors with final color having alpha 1
 #define BLEND_PREMULT glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);  // blending of pre-multiplied colors
 
-enum { CELL_PROGRAM, CELL_BG_PROGRAM, CELL_SPECIAL_PROGRAM, CELL_FG_PROGRAM, BORDERS_PROGRAM, GRAPHICS_PROGRAM, GRAPHICS_PREMULT_PROGRAM, GRAPHICS_ALPHA_MASK_PROGRAM, BGIMAGE_PROGRAM, TINT_PROGRAM, NUM_PROGRAMS };
-enum { SPRITE_MAP_UNIT, GRAPHICS_UNIT, BGIMAGE_UNIT };
+enum { CELL_PROGRAM, CELL_BG_PROGRAM, CELL_SPECIAL_PROGRAM, CELL_FG_PROGRAM, BORDERS_PROGRAM, GRAPHICS_PROGRAM, GRAPHICS_PREMULT_PROGRAM, GRAPHICS_ALPHA_MASK_PROGRAM, BGIMAGE_PROGRAM, TINT_PROGRAM, TRAIL_PROGRAM, NUM_PROGRAMS };
+enum { SPRITE_MAP_UNIT, GRAPHICS_UNIT, BGIMAGE_UNIT, SPRITE_DECORATIONS_MAP_UNIT };
 
 // Sprites {{{
 typedef struct {
-    unsigned int cell_width, cell_height;
     int xnum, ynum, x, y, z, last_num_of_layers, last_ynum;
     GLuint texture_id;
     GLint max_texture_size, max_array_texture_layers;
+    struct decorations_map {
+        GLuint texture_id;
+        unsigned width, height;
+        size_t count;
+    } decorations_map;
 } SpriteMap;
 
 static const SpriteMap NEW_SPRITE_MAP = { .xnum = 1, .ynum = 1, .last_num_of_layers = 1, .last_ynum = -1 };
@@ -48,7 +53,7 @@ color_vec4_premult(GLint location, color_type color, GLfloat alpha) {
 
 
 SPRITE_MAP_HANDLE
-alloc_sprite_map(unsigned int cell_width, unsigned int cell_height) {
+alloc_sprite_map(void) {
     if (!max_texture_size) {
         glGetIntegerv(GL_MAX_TEXTURE_SIZE, &(max_texture_size));
         glGetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS, &(max_array_texture_layers));
@@ -65,69 +70,118 @@ alloc_sprite_map(unsigned int cell_width, unsigned int cell_height) {
     *ans = NEW_SPRITE_MAP;
     ans->max_texture_size = max_texture_size;
     ans->max_array_texture_layers = max_array_texture_layers;
-    ans->cell_width = cell_width; ans->cell_height = cell_height;
     return (SPRITE_MAP_HANDLE)ans;
 }
 
-SPRITE_MAP_HANDLE
-free_sprite_map(SPRITE_MAP_HANDLE sm) {
-    SpriteMap *sprite_map = (SpriteMap*)sm;
+void
+free_sprite_data(FONTS_DATA_HANDLE fg) {
+    SpriteMap *sprite_map = (SpriteMap*)fg->sprite_map;
     if (sprite_map) {
         if (sprite_map->texture_id) free_texture(&sprite_map->texture_id);
+        if (sprite_map->decorations_map.texture_id) free_texture(&sprite_map->texture_id);
         free(sprite_map);
+        fg->sprite_map = NULL;
     }
-    return NULL;
 }
 
-static bool copy_image_warned = false;
 
 static void
-copy_image_sub_data(GLuint src_texture_id, GLuint dest_texture_id, unsigned int width, unsigned int height, unsigned int num_levels) {
-    if (!GLAD_GL_ARB_copy_image) {
-        // ARB_copy_image not available, do a slow roundtrip copy
-        if (!copy_image_warned) {
-            copy_image_warned = true;
-            log_error("WARNING: Your system's OpenGL implementation does not have glCopyImageSubData, falling back to a slower implementation");
-        }
-        size_t sz = (size_t)width * height * num_levels;
-        pixel *src = malloc(sz * sizeof(pixel));
-        if (src == NULL) { fatal("Out of memory."); }
-        glBindTexture(GL_TEXTURE_2D_ARRAY, src_texture_id);
-        glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, GL_UNSIGNED_BYTE, src);
-        glBindTexture(GL_TEXTURE_2D_ARRAY, dest_texture_id);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-        glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, width, height, num_levels, GL_RGBA, GL_UNSIGNED_BYTE, src);
-        free(src);
-    } else {
-        glCopyImageSubData(src_texture_id, GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, dest_texture_id, GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, width, height, num_levels);
+copy_32bit_texture(GLuint old_texture, GLuint new_texture, GLenum texture_type) {
+    // requires new texture to be at least as big as old texture. Assumes textures are 32bits per pixel
+    GLint width, height, layers;
+    glBindTexture(texture_type, old_texture);
+    glGetTexLevelParameteriv(texture_type, 0, GL_TEXTURE_WIDTH, &width);
+    glGetTexLevelParameteriv(texture_type, 0, GL_TEXTURE_HEIGHT, &height);
+    glGetTexLevelParameteriv(texture_type, 0, GL_TEXTURE_DEPTH, &layers);
+    if (GLAD_GL_ARB_copy_image) { glCopyImageSubData(old_texture, texture_type, 0, 0, 0, 0, new_texture, texture_type, 0, 0, 0, 0, width, height, layers); return; }
+
+    static bool copy_image_warned = false;
+    // ARB_copy_image not available, do a slow roundtrip copy
+    if (!copy_image_warned) {
+        copy_image_warned = true;
+        log_error("WARNING: Your system's OpenGL implementation does not have glCopyImageSubData, falling back to a slower implementation");
     }
+
+    GLint internal_format;
+    glGetTexLevelParameteriv(texture_type, 0, GL_TEXTURE_INTERNAL_FORMAT, &internal_format);
+    GLenum format, type;
+    switch(internal_format) {
+        case GL_R8UI: case GL_R8I: case GL_R16UI: case GL_R16I: case GL_R32UI: case GL_R32I: case GL_RG8UI: case GL_RG8I:
+        case GL_RG16UI: case GL_RG16I: case GL_RG32UI: case GL_RG32I: case GL_RGB8UI: case GL_RGB8I: case GL_RGB16UI:
+        case GL_RGB16I: case GL_RGB32UI: case GL_RGB32I: case GL_RGBA8UI: case GL_RGBA8I: case GL_RGBA16UI: case GL_RGBA16I:
+        case GL_RGBA32UI: case GL_RGBA32I:
+            format = GL_RED_INTEGER;
+            type = GL_UNSIGNED_INT;
+            break;
+        default:
+            format = GL_RGBA;
+            type = GL_UNSIGNED_INT_8_8_8_8;
+            break;
+    }
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    RAII_ALLOC(uint8_t, pixels, malloc((size_t)width * height * layers * 4u));
+    if (!pixels) fatal("Out of memory");
+    glGetTexImage(texture_type, 0, format, type, pixels);
+    glBindTexture(texture_type, new_texture);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    if (texture_type == GL_TEXTURE_2D_ARRAY) glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, width, height, layers, format, type, pixels);
+    else glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, format, type, pixels);
 }
 
+static GLuint
+setup_new_sprites_texture(GLenum texture_type) {
+    GLuint tex;
+    glGenTextures(1, &tex);
+    glBindTexture(texture_type, tex);
+    // We use GL_NEAREST otherwise glyphs that touch the edge of the cell
+    // often show a border between cells
+    glTexParameteri(texture_type, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(texture_type, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(texture_type, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(texture_type, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    return tex;
+}
+
+static void
+realloc_sprite_decorations_texture_if_needed(FONTS_DATA_HANDLE fg) {
+#define dm (sm->decorations_map)
+    SpriteMap *sm = (SpriteMap*)fg->sprite_map;
+    size_t current_capacity = (size_t)dm.width * dm.height;
+    if (dm.count < current_capacity && dm.texture_id) return;
+    GLint new_capacity = dm.count + 256;
+    GLint width = new_capacity, height = 1;
+    if (new_capacity > sm->max_texture_size) {
+        width = sm->max_texture_size;
+        height = 1 + new_capacity / width;
+    }
+    if (height > sm->max_texture_size) fatal("Max texture size too small for sprite decorations map, maybe switch to using a GL_TEXTURE_2D_ARRAY");
+    const GLenum texture_type = GL_TEXTURE_2D;
+    GLuint tex = setup_new_sprites_texture(texture_type);
+    glTexImage2D(texture_type, 0, GL_R32UI, width, height, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, NULL);
+    if (dm.texture_id) {  // copy data from old texture
+        copy_32bit_texture(dm.texture_id, tex, texture_type);
+        glDeleteTextures(1, &dm.texture_id);
+    }
+    glBindTexture(texture_type, 0);
+    dm.texture_id = tex; dm.width = width; dm.height = height;
+#undef dm
+}
 
 static void
 realloc_sprite_texture(FONTS_DATA_HANDLE fg) {
-    GLuint tex;
-    glGenTextures(1, &tex);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, tex);
-    // We use GL_NEAREST otherwise glyphs that touch the edge of the cell
-    // often show a border between cells
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    unsigned int xnum, ynum, z, znum, width, height, src_ynum;
+    unsigned int xnum, ynum, z, znum, width, height;
     sprite_tracker_current_layout(fg, &xnum, &ynum, &z);
     znum = z + 1;
     SpriteMap *sprite_map = (SpriteMap*)fg->sprite_map;
-    width = xnum * sprite_map->cell_width; height = ynum * sprite_map->cell_height;
-    glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_SRGB8_ALPHA8, width, height, znum);
-    if (sprite_map->texture_id) {
-        // need to re-alloc
-        src_ynum = MAX(1, sprite_map->last_ynum);
-        copy_image_sub_data(sprite_map->texture_id, tex, width, src_ynum * sprite_map->cell_height, sprite_map->last_num_of_layers);
+    width = xnum * fg->fcm.cell_width; height = ynum * (fg->fcm.cell_height + 1);
+    const GLenum texture_type = GL_TEXTURE_2D_ARRAY;
+    GLuint tex = setup_new_sprites_texture(texture_type);
+    glTexStorage3D(texture_type, 1, GL_SRGB8_ALPHA8, width, height, znum);
+    if (sprite_map->texture_id) { // copy old texture data into new texture
+        copy_32bit_texture(sprite_map->texture_id, tex, texture_type);
         glDeleteTextures(1, &sprite_map->texture_id);
     }
-    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+    glBindTexture(texture_type, 0);
     sprite_map->last_num_of_layers = znum;
     sprite_map->last_ynum = ynum;
     sprite_map->texture_id = tex;
@@ -137,22 +191,40 @@ static void
 ensure_sprite_map(FONTS_DATA_HANDLE fg) {
     SpriteMap *sprite_map = (SpriteMap*)fg->sprite_map;
     if (!sprite_map->texture_id) realloc_sprite_texture(fg);
+    if (!sprite_map->decorations_map.texture_id) realloc_sprite_decorations_texture_if_needed(fg);
     // We have to rebind since we don't know if the texture was ever bound
     // in the context of the current OSWindow
+    glActiveTexture(GL_TEXTURE0 + SPRITE_DECORATIONS_MAP_UNIT);
+    glBindTexture(GL_TEXTURE_2D, sprite_map->decorations_map.texture_id);
     glActiveTexture(GL_TEXTURE0 + SPRITE_MAP_UNIT);
     glBindTexture(GL_TEXTURE_2D_ARRAY, sprite_map->texture_id);
 }
 
 void
-send_sprite_to_gpu(FONTS_DATA_HANDLE fg, unsigned int x, unsigned int y, unsigned int z, pixel *buf) {
+send_sprite_to_gpu(FONTS_DATA_HANDLE fg, sprite_index idx, pixel *buf, sprite_index decoration_idx) {
     SpriteMap *sprite_map = (SpriteMap*)fg->sprite_map;
-    unsigned int xnum, ynum, znum;
+    unsigned int xnum, ynum, znum, x, y, z;
+#define dm (sprite_map->decorations_map)
+    if (idx >= dm.count) dm.count = idx + 1;
+    realloc_sprite_decorations_texture_if_needed(fg);
+    div_t d = div(idx, dm.width);
+    x = d.rem; y = d.quot;
+    glActiveTexture(GL_TEXTURE0 + SPRITE_DECORATIONS_MAP_UNIT);
+    glBindTexture(GL_TEXTURE_2D, dm.texture_id);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, 1, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, &decoration_idx);
+#undef dm
     sprite_tracker_current_layout(fg, &xnum, &ynum, &znum);
-    if ((int)znum >= sprite_map->last_num_of_layers || (znum == 0 && (int)ynum > sprite_map->last_ynum)) realloc_sprite_texture(fg);
+    if ((int)znum >= sprite_map->last_num_of_layers || (znum == 0 && (int)ynum > sprite_map->last_ynum)) {
+        realloc_sprite_texture(fg);
+        sprite_tracker_current_layout(fg, &xnum, &ynum, &znum);
+    }
+    glActiveTexture(GL_TEXTURE0 + SPRITE_MAP_UNIT);
     glBindTexture(GL_TEXTURE_2D_ARRAY, sprite_map->texture_id);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    x *= sprite_map->cell_width; y *= sprite_map->cell_height;
-    glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, x, y, z, sprite_map->cell_width, sprite_map->cell_height, 1, GL_RGBA, GL_UNSIGNED_INT_8_8_8_8, buf);
+    sprite_index_to_pos(idx, xnum, ynum, &x, &y, &z);
+    x *= fg->fcm.cell_width; y *= (fg->fcm.cell_height + 1);
+    glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, x, y, z, fg->fcm.cell_width, fg->fcm.cell_height + 1, 1, GL_RGBA, GL_UNSIGNED_INT_8_8_8_8, buf);
 }
 
 void
@@ -229,7 +301,7 @@ init_cell_program(void) {
     // Sanity check to ensure the attribute location binding worked
 #define C(p, name, expected) { int aloc = attrib_location(p, #name); if (aloc != expected && aloc != -1) fatal("The attribute location for %s is %d != %d in program: %d", #name, aloc, expected, p); }
     for (int p = CELL_PROGRAM; p < BORDERS_PROGRAM; p++) {
-        C(p, colors, 0); C(p, sprite_coords, 1); C(p, is_selected, 2);
+        C(p, colors, 0); C(p, sprite_idx, 1); C(p, is_selected, 2); C(p, decorations_sprite_map, 3);
     }
 #undef C
     for (int i = GRAPHICS_PROGRAM; i <= GRAPHICS_ALPHA_MASK_PROGRAM; i++) {
@@ -250,7 +322,7 @@ create_cell_vao(void) {
 #define A1(name, size, dtype, offset) A(name, size, dtype, (void*)(offsetof(GPUCell, offset)), sizeof(GPUCell))
 
     add_buffer_to_vao(vao_idx, GL_ARRAY_BUFFER);
-    A1(sprite_coords, 4, GL_UNSIGNED_SHORT, sprite_x);
+    A1(sprite_idx, 2, GL_UNSIGNED_INT, sprite_idx);
     A1(colors, 3, GL_UNSIGNED_INT, fg);
 
     add_buffer_to_vao(vao_idx, GL_ARRAY_BUFFER);
@@ -292,12 +364,16 @@ pick_cursor_color(Line *line, const ColorProfile *color_profile, color_type cell
 static void
 cell_update_uniform_block(ssize_t vao_idx, Screen *screen, int uniform_buffer, const CellRenderData *crd, CursorRenderInfo *cursor, OSWindow *os_window) {
     struct GPUCellRenderData {
-        GLfloat xstart, ystart, dx, dy, sprite_dx, sprite_dy, background_opacity, use_cell_bg_for_selection_fg, use_cell_fg_for_selection_color, use_cell_for_selection_bg;
+        GLfloat xstart, ystart, dx, dy, use_cell_bg_for_selection_fg, use_cell_fg_for_selection_color, use_cell_for_selection_bg;
 
-        GLuint default_fg, default_bg, highlight_fg, highlight_bg, cursor_fg, cursor_bg, url_color, url_style, inverted;
+        GLuint default_fg, highlight_fg, highlight_bg, cursor_fg, cursor_bg, url_color, url_style, inverted;
 
-        GLuint xnum, ynum, cursor_fg_sprite_idx;
-        GLfloat cursor_x, cursor_y, cursor_w;
+        GLuint xnum, ynum, sprites_xnum, sprites_ynum, cursor_fg_sprite_idx, cell_height;
+        GLuint cursor_x1, cursor_x2, cursor_y1, cursor_y2;
+        GLfloat cursor_opacity;
+
+        GLuint bg_colors0, bg_colors1, bg_colors2, bg_colors3, bg_colors4, bg_colors5, bg_colors6, bg_colors7;
+        GLfloat bg_opacities0, bg_opacities1, bg_opacities2, bg_opacities3, bg_opacities4, bg_opacities5, bg_opacities6, bg_opacities7;
     };
     // Send the uniform data
     struct GPUCellRenderData *rd = (struct GPUCellRenderData*)map_vao_buffer(vao_idx, uniform_buffer, GL_WRITE_ONLY);
@@ -306,8 +382,13 @@ cell_update_uniform_block(ssize_t vao_idx, Screen *screen, int uniform_buffer, c
         copy_color_table_to_buffer(cp, (GLuint*)rd, cell_program_layouts[CELL_PROGRAM].color_table.offset / sizeof(GLuint), cell_program_layouts[CELL_PROGRAM].color_table.stride / sizeof(GLuint));
     }
 #define COLOR(name) colorprofile_to_color(cp, cp->overridden.name, cp->configured.name).rgb
-    rd->default_fg = COLOR(default_fg); rd->default_bg = COLOR(default_bg);
+    rd->default_fg = COLOR(default_fg);
     rd->highlight_fg = COLOR(highlight_fg); rd->highlight_bg = COLOR(highlight_bg);
+    rd->bg_colors0 = COLOR(default_bg);
+    rd->bg_opacities0 = os_window->is_semi_transparent ? os_window->background_opacity : 1.0f;
+#define SETBG(which) colorprofile_to_transparent_color(cp, which - 1, &rd->bg_colors##which, &rd->bg_opacities##which)
+    SETBG(1); SETBG(2); SETBG(3); SETBG(4); SETBG(5); SETBG(6); SETBG(7);
+#undef SETBG
     // selection
     if (IS_SPECIAL_COLOR(highlight_fg)) {
         if (IS_SPECIAL_COLOR(highlight_bg)) {
@@ -320,32 +401,24 @@ cell_update_uniform_block(ssize_t vao_idx, Screen *screen, int uniform_buffer, c
     }
     rd->use_cell_for_selection_bg = IS_SPECIAL_COLOR(highlight_bg) ? 1. : 0.;
     // Cursor position
-    enum { BLOCK_IDX = 0, BEAM_IDX = NUM_UNDERLINE_STYLES + 3, UNDERLINE_IDX = NUM_UNDERLINE_STYLES + 4, UNFOCUSED_IDX = NUM_UNDERLINE_STYLES + 5 };
+    enum { BLOCK_IDX = 0, BEAM_IDX = 2, UNDERLINE_IDX = 3, UNFOCUSED_IDX = 4 };
     Line *line_for_cursor = NULL;
-    if (cursor->is_visible) {
-        rd->cursor_x = cursor->x, rd->cursor_y = cursor->y;
-        if (cursor->is_focused) {
-            switch(cursor->shape) {
-                default:
-                    rd->cursor_fg_sprite_idx = BLOCK_IDX; break;
-                case CURSOR_BEAM:
-                    rd->cursor_fg_sprite_idx = BEAM_IDX; break;
-                case CURSOR_UNDERLINE:
-                    rd->cursor_fg_sprite_idx = UNDERLINE_IDX; break;
-            }
-        } else {
-            switch(OPT(cursor_shape_unfocused)) {
-                default:
-                    rd->cursor_fg_sprite_idx = UNFOCUSED_IDX; break;
-                case CURSOR_BEAM:
-                    rd->cursor_fg_sprite_idx = BEAM_IDX; break;
-                case CURSOR_UNDERLINE:
-                    rd->cursor_fg_sprite_idx = UNDERLINE_IDX; break;
-                case CURSOR_BLOCK:
-                    rd->cursor_fg_sprite_idx = BLOCK_IDX; break;
-            }
-        }
-        color_type cell_fg = rd->default_fg, cell_bg = rd->default_bg;
+    if (cursor->opacity > 0) {
+        rd->cursor_x1 = cursor->x, rd->cursor_y1 = cursor->y;
+        rd->cursor_x2 = cursor->x, rd->cursor_y2 = cursor->y;
+        rd->cursor_opacity = cursor->opacity;
+        CursorShape cs = (cursor->is_focused || OPT(cursor_shape_unfocused) == NO_CURSOR_SHAPE) ? cursor->shape : OPT(cursor_shape_unfocused);
+        switch(cs) {
+            case CURSOR_BEAM:
+                rd->cursor_fg_sprite_idx = BEAM_IDX; break;
+            case CURSOR_UNDERLINE:
+                rd->cursor_fg_sprite_idx = UNDERLINE_IDX; break;
+            case CURSOR_BLOCK: case NUM_OF_CURSOR_SHAPES: case NO_CURSOR_SHAPE:
+                rd->cursor_fg_sprite_idx = BLOCK_IDX; break;
+            case CURSOR_HOLLOW:
+                rd->cursor_fg_sprite_idx = UNFOCUSED_IDX; break;
+        };
+        color_type cell_fg = rd->default_fg, cell_bg = rd->bg_colors0;
         index_type cell_color_x = cursor->x;
         bool reversed = false;
         if (cursor->x < screen->columns && cursor->y < screen->lines) {
@@ -357,22 +430,41 @@ cell_update_uniform_block(ssize_t vao_idx, Screen *screen, int uniform_buffer, c
         }
         if (line_for_cursor) {
             colors_for_cell(line_for_cursor, cp, &cell_color_x, &cell_fg, &cell_bg, &reversed);
+            const CPUCell *cursor_cell;
+            const bool large_cursor = ((cursor_cell = &line_for_cursor->cpu_cells[cursor->x])->is_multicell) && cursor_cell->x == 0 && cursor_cell->y == 0;
+            if (large_cursor) {
+                switch(cs) {
+                    case CURSOR_BEAM:
+                        rd->cursor_y2 += cursor_cell->scale - 1; break;
+                    case CURSOR_UNDERLINE:
+                        rd->cursor_y1 += cursor_cell->scale - 1;
+                        rd->cursor_y2 = rd->cursor_y1;
+                        rd->cursor_x2 += mcd_x_limit(cursor_cell) - 1;
+                        break;
+                    case CURSOR_BLOCK:
+                        rd->cursor_y2 += cursor_cell->scale - 1;
+                        rd->cursor_x2 += mcd_x_limit(cursor_cell) - 1;
+                        break;
+                    case CURSOR_HOLLOW: case NUM_OF_CURSOR_SHAPES: case NO_CURSOR_SHAPE: break;
+                };
+            }
         }
         if (IS_SPECIAL_COLOR(cursor_color)) {
-            if (line_for_cursor) pick_cursor_color(line_for_cursor, cp, cell_fg, cell_bg, cell_color_x, &rd->cursor_fg, &rd->cursor_bg, rd->default_fg, rd->default_bg);
-            else { rd->cursor_fg = rd->default_bg; rd->cursor_bg = rd->default_fg; }
+            if (line_for_cursor) pick_cursor_color(line_for_cursor, cp, cell_fg, cell_bg, cell_color_x, &rd->cursor_fg, &rd->cursor_bg, rd->default_fg, rd->bg_colors0);
+            else { rd->cursor_fg = rd->bg_colors0; rd->cursor_bg = rd->default_fg; }
             if (cell_bg == cell_fg) {
-                rd->cursor_fg = rd->default_bg; rd->cursor_bg = rd->default_fg;
+                rd->cursor_fg = rd->bg_colors0; rd->cursor_bg = rd->default_fg;
             } else { rd->cursor_fg = cell_bg; rd->cursor_bg = cell_fg; }
         } else {
             rd->cursor_bg = COLOR(cursor_color);
             if (IS_SPECIAL_COLOR(cursor_text_color)) rd->cursor_fg = cell_bg;
             else rd->cursor_fg = COLOR(cursor_text_color);
         }
-    } else rd->cursor_x = screen->columns, rd->cursor_y = screen->lines;
-    rd->cursor_w = rd->cursor_x;
-    if ((rd->cursor_fg_sprite_idx == BLOCK_IDX || rd->cursor_fg_sprite_idx == UNDERLINE_IDX) && line_for_cursor && line_for_cursor->gpu_cells[cursor->x].attrs.width > 1) {
-        rd->cursor_w += 1;
+        // store last rendered cursor color for trail rendering
+        screen->last_rendered.cursor_bg = rd->cursor_bg;
+    } else {
+        rd->cursor_x1 = screen->columns + 1; rd->cursor_x2 = screen->columns;
+        rd->cursor_y1 = screen->lines + 1; rd->cursor_y2 = screen->lines;
     }
 
     rd->xnum = screen->columns; rd->ynum = screen->lines;
@@ -380,9 +472,9 @@ cell_update_uniform_block(ssize_t vao_idx, Screen *screen, int uniform_buffer, c
     rd->xstart = crd->gl.xstart; rd->ystart = crd->gl.ystart; rd->dx = crd->gl.dx; rd->dy = crd->gl.dy;
     unsigned int x, y, z;
     sprite_tracker_current_layout(os_window->fonts_data, &x, &y, &z);
-    rd->sprite_dx = 1.0f / (float)x; rd->sprite_dy = 1.0f / (float)y;
+    rd->sprites_xnum = x; rd->sprites_ynum = y;
     rd->inverted = screen_invert_colors(screen) ? 1 : 0;
-    rd->background_opacity = os_window->is_semi_transparent ? os_window->background_opacity : 1.0f;
+    rd->cell_height = os_window->fonts_data->fcm.cell_height;
 
 #undef COLOR
     rd->url_color = OPT(url_color); rd->url_style = OPT(url_style);
@@ -448,6 +540,7 @@ cell_prepare_to_render(ssize_t vao_idx, Screen *screen, GLfloat xstart, GLfloat 
 #undef update_cell_data
     screen->last_rendered.columns = screen->columns;
     screen->last_rendered.lines = screen->lines;
+
     return changed;
 }
 
@@ -574,15 +667,14 @@ viewport_for_cells(const CellRenderData *crd) {
 }
 
 static void
-draw_cells_simple(ssize_t vao_idx, Screen *screen, const CellRenderData *crd, bool is_semi_transparent) {
+draw_cells_simple(ssize_t vao_idx, Screen *screen, const CellRenderData *crd, GraphicsRenderData grd, bool is_semi_transparent) {
     bind_program(CELL_PROGRAM);
     glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, screen->lines * screen->columns);
-    GraphicsManager *grman = screen->paused_rendering.expires_at && screen->paused_rendering.grman ? screen->paused_rendering.grman : screen->grman;
-    if (grman->render_data.count) {
+    if (grd.count) {
         glEnable(GL_BLEND);
         int program = GRAPHICS_PROGRAM;
         if (is_semi_transparent) { BLEND_PREMULT; program = GRAPHICS_PREMULT_PROGRAM; } else { BLEND_ONTO_OPAQUE; }
-        draw_graphics(program, vao_idx, grman->render_data.item, 0, grman->render_data.count, viewport_for_cells(crd));
+        draw_graphics(program, vao_idx, grd.images, 0, grd.count, viewport_for_cells(crd));
         glDisable(GL_BLEND);
     }
 }
@@ -647,6 +739,7 @@ set_cell_uniforms(float current_inactive_text_alpha, bool force) {
             switch(i) {
                 case CELL_PROGRAM: case CELL_FG_PROGRAM:
                     glUniform1i(cu->sprites, SPRITE_MAP_UNIT);
+                    glUniform1i(cu->sprite_decorations_map, SPRITE_DECORATIONS_MAP_UNIT);
                     glUniform1f(cu->dim_opacity, OPT(dim_opacity));
                     glUniform1f(cu->text_contrast, text_contrast);
                     glUniform1f(cu->text_gamma_adjustment, text_gamma_adjustment);
@@ -670,7 +763,7 @@ static GLfloat
 render_a_bar(OSWindow *os_window, Screen *screen, const CellRenderData *crd, WindowBarData *bar, PyObject *title, bool along_bottom) {
     GLfloat left = os_window->viewport_width * (crd->gl.xstart + 1.f) / 2.f;
     GLfloat right = left + os_window->viewport_width * crd->gl.width / 2.f;
-    unsigned bar_height = os_window->fonts_data->cell_height + 2;
+    unsigned bar_height = os_window->fonts_data->fcm.cell_height + 2;
     if (!bar_height || right <= left) return 0;
     unsigned bar_width = (unsigned)ceilf(right - left);
     if (!bar->buf || bar->width != bar_width || bar->height != bar_height) {
@@ -797,7 +890,7 @@ draw_window_number(OSWindow *os_window, Screen *screen, const CellRenderData *cr
     GLfloat right = left + os_window->viewport_width * crd->gl.width / 2.f;
     GLfloat title_bar_height = 0;
     size_t requested_height = (size_t)(os_window->viewport_height * crd->gl.height / 2.f);
-    if (window->title && PyUnicode_Check(window->title) && (requested_height > (os_window->fonts_data->cell_height + 1) * 2)) {
+    if (window->title && PyUnicode_Check(window->title) && (requested_height > (os_window->fonts_data->fcm.cell_height + 1) * 2)) {
         title_bar_height = render_a_bar(os_window, screen, crd, &window->title_bar_data, window->title, false);
     }
     GLfloat ystart = crd->gl.ystart, height = crd->gl.height, xstart = crd->gl.xstart, width = crd->gl.width;
@@ -865,7 +958,7 @@ draw_visual_bell_flash(GLfloat intensity, const CellRenderData *crd, Screen *scr
 }
 
 static void
-draw_cells_interleaved(ssize_t vao_idx, Screen *screen, OSWindow *w, const CellRenderData *crd, const WindowLogoRenderData *wl) {
+draw_cells_interleaved(ssize_t vao_idx, Screen *screen, OSWindow *w, const CellRenderData *crd, GraphicsRenderData grd, const WindowLogoRenderData *wl) {
     glEnable(GL_BLEND);
     BLEND_ONTO_OPAQUE;
 
@@ -879,21 +972,20 @@ draw_cells_interleaved(ssize_t vao_idx, Screen *screen, OSWindow *w, const CellR
         BLEND_ONTO_OPAQUE;
     }
 
-    GraphicsManager *grman = screen->paused_rendering.expires_at && screen->paused_rendering.grman ? screen->paused_rendering.grman : screen->grman;
-    if (grman->num_of_below_refs || has_bgimage(w) || wl) {
+    if (grd.num_of_below_refs || has_bgimage(w) || wl) {
         if (wl) {
             draw_window_logo(vao_idx, w, wl, crd);
             BLEND_ONTO_OPAQUE;
         }
-        if (grman->num_of_below_refs) draw_graphics(
-                GRAPHICS_PROGRAM, vao_idx, grman->render_data.item, 0, grman->num_of_below_refs, viewport_for_cells(crd));
+        if (grd.num_of_below_refs) draw_graphics(
+                GRAPHICS_PROGRAM, vao_idx, grd.images, 0, grd.num_of_below_refs, viewport_for_cells(crd));
         bind_program(CELL_BG_PROGRAM);
         // draw background for non-default bg cells
         glUniform1ui(cell_program_layouts[CELL_BG_PROGRAM].uniforms.draw_bg_bitfield, 2);
         glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, screen->lines * screen->columns);
     }
 
-    if (grman->num_of_negative_refs) draw_graphics(GRAPHICS_PROGRAM, vao_idx, grman->render_data.item, grman->num_of_below_refs, grman->num_of_negative_refs, viewport_for_cells(crd));
+    if (grd.num_of_negative_refs) draw_graphics(GRAPHICS_PROGRAM, vao_idx, grd.images, grd.num_of_below_refs, grd.num_of_negative_refs, viewport_for_cells(crd));
 
     bind_program(CELL_SPECIAL_PROGRAM);
     glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, screen->lines * screen->columns);
@@ -903,13 +995,13 @@ draw_cells_interleaved(ssize_t vao_idx, Screen *screen, OSWindow *w, const CellR
     glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, screen->lines * screen->columns);
     BLEND_ONTO_OPAQUE;
 
-    if (grman->num_of_positive_refs) draw_graphics(GRAPHICS_PROGRAM, vao_idx, grman->render_data.item, grman->num_of_negative_refs + grman->num_of_below_refs, grman->num_of_positive_refs, viewport_for_cells(crd));
+    if (grd.num_of_positive_refs) draw_graphics(GRAPHICS_PROGRAM, vao_idx, grd.images, grd.num_of_negative_refs + grd.num_of_below_refs, grd.num_of_positive_refs, viewport_for_cells(crd));
 
     glDisable(GL_BLEND);
 }
 
 static void
-draw_cells_interleaved_premult(ssize_t vao_idx, Screen *screen, OSWindow *os_window, const CellRenderData *crd, const WindowLogoRenderData *wl) {
+draw_cells_interleaved_premult(ssize_t vao_idx, Screen *screen, OSWindow *os_window, const CellRenderData *crd, GraphicsRenderData grd, const WindowLogoRenderData *wl) {
     if (OPT(background_tint) > 0.f) {
         glEnable(GL_BLEND);
         draw_tint(true, screen, crd);
@@ -924,14 +1016,13 @@ draw_cells_interleaved_premult(ssize_t vao_idx, Screen *screen, OSWindow *os_win
     glEnable(GL_BLEND);
     BLEND_PREMULT;
 
-    GraphicsManager *grman = screen->paused_rendering.expires_at && screen->paused_rendering.grman ? screen->paused_rendering.grman : screen->grman;
-    if (grman->num_of_below_refs || has_bgimage(os_window) || wl) {
+    if (grd.num_of_below_refs || has_bgimage(os_window) || wl) {
         if (wl) {
             draw_window_logo(vao_idx, os_window, wl, crd);
             BLEND_PREMULT;
         }
-        if (grman->num_of_below_refs) draw_graphics(
-            GRAPHICS_PREMULT_PROGRAM, vao_idx, grman->render_data.item, 0, grman->num_of_below_refs, viewport_for_cells(crd));
+        if (grd.num_of_below_refs) draw_graphics(
+            GRAPHICS_PREMULT_PROGRAM, vao_idx, grd.images, 0, grd.num_of_below_refs, viewport_for_cells(crd));
         bind_program(CELL_BG_PROGRAM);
         // Draw background for non-default bg cells
         glUniform1ui(cell_program_layouts[CELL_BG_PROGRAM].uniforms.draw_bg_bitfield, 2);
@@ -942,8 +1033,8 @@ draw_cells_interleaved_premult(ssize_t vao_idx, Screen *screen, OSWindow *os_win
         glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, screen->lines * screen->columns);
     }
 
-    if (grman->num_of_negative_refs) {
-        draw_graphics(GRAPHICS_PREMULT_PROGRAM, vao_idx, grman->render_data.item, grman->num_of_below_refs, grman->num_of_negative_refs, viewport_for_cells(crd));
+    if (grd.num_of_negative_refs) {
+        draw_graphics(GRAPHICS_PREMULT_PROGRAM, vao_idx, grd.images, grd.num_of_below_refs, grd.num_of_negative_refs, viewport_for_cells(crd));
     }
 
     bind_program(CELL_SPECIAL_PROGRAM);
@@ -952,7 +1043,7 @@ draw_cells_interleaved_premult(ssize_t vao_idx, Screen *screen, OSWindow *os_win
     bind_program(CELL_FG_PROGRAM);
     glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, screen->lines * screen->columns);
 
-    if (grman->num_of_positive_refs) draw_graphics(GRAPHICS_PREMULT_PROGRAM, vao_idx, grman->render_data.item, grman->num_of_negative_refs + grman->num_of_below_refs, grman->num_of_positive_refs, viewport_for_cells(crd));
+    if (grd.num_of_positive_refs) draw_graphics(GRAPHICS_PREMULT_PROGRAM, vao_idx, grd.images, grd.num_of_negative_refs + grd.num_of_below_refs, grd.num_of_positive_refs, viewport_for_cells(crd));
 
     glDisable(GL_BLEND);
 }
@@ -975,31 +1066,23 @@ send_cell_data_to_gpu(ssize_t vao_idx, GLfloat xstart, GLfloat ystart, GLfloat d
     return changed;
 }
 
-static float
-ease_out_cubic(float phase) {
-    return 1.0f - powf(1.0f - phase, 3.0f);
-}
-
-static float
-ease_in_out_cubic(float phase) {
-    return phase < 0.5f ?
-        4.0f * powf(phase, 3.0f) :
-        1.0f - powf(-2.0f * phase + 2.0f, 3.0f) / 2.0f;
-}
-
-static float
-visual_bell_intensity(float phase) {
-    static const float peak = 0.2f;
-    const float fade = 1.0f - peak;
-    return phase < peak ? ease_out_cubic(phase / peak) : ease_in_out_cubic((1.0f - phase) / fade);
-}
+static Animation *default_visual_bell_animation = NULL;
 
 static float
 get_visual_bell_intensity(Screen *screen) {
     if (screen->start_visual_bell_at > 0) {
-        monotonic_t progress = monotonic() - screen->start_visual_bell_at;
-        monotonic_t duration = OPT(visual_bell_duration);
-        if (progress <= duration) return visual_bell_intensity((float)progress / duration);
+        if (!default_visual_bell_animation) {
+            default_visual_bell_animation = alloc_animation();
+            if (!default_visual_bell_animation) fatal("Out of memory");
+            add_cubic_bezier_animation(default_visual_bell_animation, 0, 1, EASE_IN_OUT);
+            add_cubic_bezier_animation(default_visual_bell_animation, 1, 0, EASE_IN_OUT);
+        }
+        const monotonic_t progress = monotonic() - screen->start_visual_bell_at;
+        const monotonic_t duration = OPT(visual_bell_duration) / 2;
+        if (progress <= duration) {
+            Animation *a = animation_is_valid(OPT(animation.visual_bell)) ? OPT(animation.visual_bell) : default_visual_bell_animation;
+            return (float)apply_easing_curve(a, progress / (double)duration, duration);
+        }
         screen->start_visual_bell_at = 0;
     }
     return 0.0f;
@@ -1037,24 +1120,26 @@ draw_cells(ssize_t vao_idx, const WindowRenderData *srd, OSWindow *os_window, bo
         has_underlying_image = true;
         set_on_gpu_state(window->window_logo.instance, true);
     } else wl = NULL;
-    ImageRenderData *previous_graphics_render_data = NULL;
+    ImageRenderData *scaled_render_data = NULL;
     GraphicsManager *grman = screen->paused_rendering.expires_at && screen->paused_rendering.grman ? screen->paused_rendering.grman : screen->grman;
-    if (os_window->live_resize.in_progress && grman->render_data.count && (crd.x_ratio != 1 || crd.y_ratio != 1)) {
-        previous_graphics_render_data = malloc(sizeof(previous_graphics_render_data[0]) * grman->render_data.capacity);
-        if (previous_graphics_render_data) {
-            memcpy(previous_graphics_render_data, grman->render_data.item, sizeof(previous_graphics_render_data[0]) * grman->render_data.count);
-            for (size_t i = 0; i < grman->render_data.count; i++)
-                scale_rendered_graphic(grman->render_data.item + i, srd->xstart, srd->ystart, crd.x_ratio, crd.y_ratio);
+    GraphicsRenderData grd = grman_render_data(grman);
+    if (os_window->live_resize.in_progress && grd.count && (crd.x_ratio != 1 || crd.y_ratio != 1)) {
+        scaled_render_data = malloc(sizeof(scaled_render_data[0]) * grd.count);
+        if (scaled_render_data) {
+            memcpy(scaled_render_data, grd.images, sizeof(scaled_render_data[0]) * grd.count);
+            grd.images = scaled_render_data;
+            for (size_t i = 0; i < grd.count; i++)
+                scale_rendered_graphic(grd.images + i, srd->xstart, srd->ystart, crd.x_ratio, crd.y_ratio);
         }
     }
     bool use_premult = false;
-    has_underlying_image |= grman->num_of_below_refs > 0 || grman->num_of_negative_refs > 0;
+    has_underlying_image |= grd.num_of_below_refs > 0 || grd.num_of_negative_refs > 0;
     if (os_window->is_semi_transparent) {
-        if (has_underlying_image) { draw_cells_interleaved_premult(vao_idx, screen, os_window, &crd, wl); use_premult = true; }
-        else draw_cells_simple(vao_idx, screen, &crd, os_window->is_semi_transparent);
+        if (has_underlying_image) { draw_cells_interleaved_premult(vao_idx, screen, os_window, &crd, grd, wl); use_premult = true; }
+        else draw_cells_simple(vao_idx, screen, &crd, grd, os_window->is_semi_transparent);
     } else {
-        if (has_underlying_image) draw_cells_interleaved(vao_idx, screen, os_window, &crd, wl);
-        else draw_cells_simple(vao_idx, screen, &crd, os_window->is_semi_transparent);
+        if (has_underlying_image) draw_cells_interleaved(vao_idx, screen, os_window, &crd, grd, wl);
+        else draw_cells_simple(vao_idx, screen, &crd, grd, os_window->is_semi_transparent);
     }
     draw_scroll_indicator(use_premult, screen, &crd);
 
@@ -1065,10 +1150,7 @@ draw_cells(ssize_t vao_idx, const WindowRenderData *srd, OSWindow *os_window, bo
 
     if (window && screen->display_window_char) draw_window_number(os_window, screen, &crd, window);
     if (OPT(show_hyperlink_targets) && window && screen->current_hyperlink_under_mouse.id && !is_mouse_hidden(os_window)) draw_hyperlink_target(os_window, screen, &crd, window);
-    if (previous_graphics_render_data) {
-        free(grman->render_data.item);
-        grman->render_data.item = previous_graphics_render_data;
-    }
+    free(scaled_render_data);
 }
 // }}}
 
@@ -1104,6 +1186,7 @@ draw_borders(ssize_t vao_idx, unsigned int num_border_rects, BorderRect *rect_bu
     float background_opacity = w->is_semi_transparent ? w->background_opacity: 1.0f;
     float tint_opacity = background_opacity;
     float tint_premult = background_opacity;
+    bind_vertex_array(vao_idx);
     if (has_bgimage(w)) {
         glEnable(GL_BLEND);
         BLEND_ONTO_OPAQUE;
@@ -1115,7 +1198,6 @@ draw_borders(ssize_t vao_idx, unsigned int num_border_rects, BorderRect *rect_bu
     }
 
     if (num_border_rects) {
-        bind_vertex_array(vao_idx);
         bind_program(BORDERS_PROGRAM);
         if (rect_data_is_dirty) {
             const size_t sz = sizeof(BorderRect) * num_border_rects;
@@ -1139,10 +1221,43 @@ draw_borders(ssize_t vao_idx, unsigned int num_border_rects, BorderRect *rect_bu
             else { BLEND_ONTO_OPAQUE_WITH_OPAQUE_OUTPUT; }
         }
         glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, num_border_rects);
-        unbind_vertex_array();
         unbind_program();
     }
+    unbind_vertex_array();
     if (has_bgimage(w)) glDisable(GL_BLEND);
+}
+
+// }}}
+
+// Cursor Trail {{{
+typedef struct {
+    TrailUniforms uniforms;
+} TrailProgramLayout;
+static TrailProgramLayout trail_program_layout;
+
+static void
+init_trail_program(void) {
+    get_uniform_locations_trail(TRAIL_PROGRAM, &trail_program_layout.uniforms);
+}
+
+void
+draw_cursor_trail(CursorTrail *trail, Window *active_window) {
+    bind_program(TRAIL_PROGRAM);
+    glEnable(GL_BLEND);
+    BLEND_ONTO_OPAQUE;
+
+    glUniform4fv(trail_program_layout.uniforms.x_coords, 1, trail->corner_x);
+    glUniform4fv(trail_program_layout.uniforms.y_coords, 1, trail->corner_y);
+
+    glUniform2fv(trail_program_layout.uniforms.cursor_edge_x, 1, trail->cursor_edge_x);
+    glUniform2fv(trail_program_layout.uniforms.cursor_edge_y, 1, trail->cursor_edge_y);
+
+    color_vec3(trail_program_layout.uniforms.trail_color, active_window ? active_window->render_data.screen->last_rendered.cursor_bg : OPT(foreground));
+    glUniform1fv(trail_program_layout.uniforms.trail_opacity, 1, &trail->opacity);
+
+    glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+    glDisable(GL_BLEND);
+    unbind_program();
 }
 
 // }}}
@@ -1219,6 +1334,8 @@ NO_ARG(init_borders_program)
 
 NO_ARG(init_cell_program)
 
+NO_ARG(init_trail_program)
+
 static PyObject*
 sprite_map_set_limits(PyObject UNUSED *self, PyObject *args) {
     unsigned int w, h;
@@ -1243,14 +1360,20 @@ static PyMethodDef module_methods[] = {
     MW(unbind_program, METH_NOARGS),
     MW(init_borders_program, METH_NOARGS),
     MW(init_cell_program, METH_NOARGS),
+    MW(init_trail_program, METH_NOARGS),
 
     {NULL, NULL, 0, NULL}        /* Sentinel */
 };
 
+static void
+finalize(void) {
+    default_visual_bell_animation = free_animation(default_visual_bell_animation);
+}
+
 bool
 init_shaders(PyObject *module) {
 #define C(x) if (PyModule_AddIntConstant(module, #x, x) != 0) { PyErr_NoMemory(); return false; }
-    C(CELL_PROGRAM); C(CELL_BG_PROGRAM); C(CELL_SPECIAL_PROGRAM); C(CELL_FG_PROGRAM); C(BORDERS_PROGRAM); C(GRAPHICS_PROGRAM); C(GRAPHICS_PREMULT_PROGRAM); C(GRAPHICS_ALPHA_MASK_PROGRAM); C(BGIMAGE_PROGRAM); C(TINT_PROGRAM);
+    C(CELL_PROGRAM); C(CELL_BG_PROGRAM); C(CELL_SPECIAL_PROGRAM); C(CELL_FG_PROGRAM); C(BORDERS_PROGRAM); C(GRAPHICS_PROGRAM); C(GRAPHICS_PREMULT_PROGRAM); C(GRAPHICS_ALPHA_MASK_PROGRAM); C(BGIMAGE_PROGRAM); C(TINT_PROGRAM); C(TRAIL_PROGRAM);
     C(GLSL_VERSION);
     C(GL_VERSION);
     C(GL_VENDOR);
@@ -1280,6 +1403,7 @@ init_shaders(PyObject *module) {
 
 #undef C
     if (PyModule_AddFunctions(module, module_methods) != 0) return false;
+    register_at_exit_cleanup_func(SHADERS_CLEANUP_FUNC, finalize);
     return true;
 }
 // }}}

@@ -4,13 +4,14 @@
 import os
 from base64 import standard_b64decode, standard_b64encode
 from io import BytesIO
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 from kitty.types import AsyncResponse
 from kitty.utils import is_png
 
 from .base import (
     MATCH_WINDOW_OPTION,
+    SUPPORTED_IMAGE_FORMATS,
     ArgsType,
     Boss,
     CmdGenerator,
@@ -43,10 +44,10 @@ class SetBackgroundImage(RemoteCommand):
 
     short_desc = 'Set the background image'
     desc = (
-        'Set the background image for the specified OS windows. You must specify the path to a PNG image that'
+        'Set the background image for the specified OS windows. You must specify the path to an image that'
         ' will be used as the background. If you specify the special value :code:`none` then any existing image will'
-        ' be removed.'
-    )
+        ' be removed. Supported image formats are: '
+    ) + ', '.join(SUPPORTED_IMAGE_FORMATS)
     options_spec = f'''\
 --all -a
 type=bool-set
@@ -106,7 +107,7 @@ failed, the command will exit with a success code.
             yield ret
         return file_pipe(path)
 
-    def response_from_kitty(self, boss: Boss, window: Optional[Window], payload_get: PayloadGetType) -> ResponseType:
+    def response_from_kitty(self, boss: Boss, window: Window | None, payload_get: PayloadGetType) -> ResponseType:
         data = payload_get('data')
         windows = self.windows_for_payload(boss, window, payload_get, window_match_name='match')
         os_windows = tuple({w.os_window_id for w in windows if w})

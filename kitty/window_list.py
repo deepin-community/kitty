@@ -3,10 +3,12 @@
 
 import weakref
 from collections import deque
+from collections.abc import Iterator
 from contextlib import suppress
 from itertools import count
-from typing import Any, Deque, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Deque, Union
 
+from .fast_data_types import Color, get_options
 from .types import OverlayType, WindowGeometry
 from .typing import EdgeLiteral, TabType, WindowType
 
@@ -28,7 +30,7 @@ def wrap_increment(val: int, num: int, delta: int) -> int:
 class WindowGroup:
 
     def __init__(self) -> None:
-        self.windows: List[WindowType] = []
+        self.windows: list[WindowType] = []
         self.id = next(group_id_counter)
 
     def __len__(self) -> int:
@@ -85,13 +87,13 @@ class WindowGroup:
         with suppress(ValueError):
             self.windows.remove(window)
 
-    def serialize_state(self) -> Dict[str, Any]:
+    def serialize_state(self) -> dict[str, Any]:
         return {
             'id': self.id,
             'windows': [w.serialize_state() for w in self.windows]
         }
 
-    def as_simple_dict(self) -> Dict[str, Any]:
+    def as_simple_dict(self) -> dict[str, Any]:
         return {
             'id': self.id,
             'windows': [w.id for w in self.windows],
@@ -120,23 +122,23 @@ class WindowGroup:
             w.set_geometry(geom)
 
     @property
-    def default_bg(self) -> int:
+    def default_bg(self) -> Color:
         if self.windows:
-            w: WindowType = self.windows[-1]
-            return w.screen.color_profile.default_bg
-        return 0
+            w = self.windows[-1]
+            return w.screen.color_profile.default_bg or get_options().background
+        return get_options().background
 
     @property
-    def geometry(self) -> Optional[WindowGeometry]:
+    def geometry(self) -> WindowGeometry | None:
         if self.windows:
-            w: WindowType = self.windows[-1]
+            w = self.windows[-1]
             return w.geometry
         return None
 
     @property
     def is_visible_in_layout(self) -> bool:
         if self.windows:
-            w: WindowType = self.windows[-1]
+            w = self.windows[-1]
             return w.is_visible_in_layout
         return False
 
@@ -144,9 +146,9 @@ class WindowGroup:
 class WindowList:
 
     def __init__(self, tab: TabType) -> None:
-        self.all_windows: List[WindowType] = []
-        self.id_map: Dict[int, WindowType] = {}
-        self.groups: List[WindowGroup] = []
+        self.all_windows: list[WindowType] = []
+        self.id_map: dict[int, WindowType] = {}
+        self.groups: list[WindowGroup] = []
         self._active_group_idx: int = -1
         self.active_group_history: Deque[int] = deque((), 64)
         self.tabref = weakref.ref(tab)
@@ -164,7 +166,7 @@ class WindowList:
         q = window if isinstance(window, int) else window.id
         return q in self.id_map
 
-    def serialize_state(self) -> Dict[str, Any]:
+    def serialize_state(self) -> dict[str, Any]:
         return {
             'active_group_idx': self.active_group_idx,
             'active_group_history': list(self.active_group_history),
@@ -176,7 +178,7 @@ class WindowList:
         return self._active_group_idx
 
     @property
-    def active_window_history(self) -> List[int]:
+    def active_window_history(self) -> list[int]:
         ans = []
         seen = set()
         gid_map = {g.id: g for g in self.groups}
@@ -189,7 +191,7 @@ class WindowList:
                     ans.append(w)
         return ans
 
-    def notify_on_active_window_change(self, old_active_window: Optional[WindowType], new_active_window: Optional[WindowType]) -> None:
+    def notify_on_active_window_change(self, old_active_window: WindowType | None, new_active_window: WindowType | None) -> None:
         if old_active_window is not None:
             old_active_window.focus_changed(False)
         if new_active_window is not None:
@@ -224,7 +226,7 @@ class WindowList:
     def change_tab(self, tab: TabType) -> None:
         self.tabref = weakref.ref(tab)
 
-    def iter_windows_with_visibility(self) -> Iterator[Tuple[WindowType, bool]]:
+    def iter_windows_with_visibility(self) -> Iterator[tuple[WindowType, bool]]:
         for g in self.groups:
             aw = g.active_window_id
             for window in g:
@@ -233,7 +235,7 @@ class WindowList:
     def iter_all_layoutable_groups(self, only_visible: bool = False) -> Iterator[WindowGroup]:
         return iter(g for g in self.groups if g.is_visible_in_layout) if only_visible else iter(self.groups)
 
-    def iter_windows_with_number(self, only_visible: bool = True) -> Iterator[Tuple[int, WindowType]]:
+    def iter_windows_with_number(self, only_visible: bool = True) -> Iterator[tuple[int, WindowType]]:
         for i, g in enumerate(self.groups):
             if not only_visible or g.is_visible_in_layout:
                 aw = g.active_window_id
@@ -261,14 +263,14 @@ class WindowList:
     def num_groups(self) -> int:
         return len(self.groups)
 
-    def group_for_window(self, x: WindowOrId) -> Optional[WindowGroup]:
+    def group_for_window(self, x: WindowOrId) -> WindowGroup | None:
         q = self.id_map[x] if isinstance(x, int) else x
         for g in self.groups:
             if q in g:
                 return g
         return None
 
-    def group_idx_for_window(self, x: WindowOrId) -> Optional[int]:
+    def group_idx_for_window(self, x: WindowOrId) -> int | None:
         q = self.id_map[x] if isinstance(x, int) else x
         for i, g in enumerate(self.groups):
             if q in g:
@@ -295,24 +297,24 @@ class WindowList:
         return iter(())
 
     @property
-    def active_group(self) -> Optional[WindowGroup]:
+    def active_group(self) -> WindowGroup | None:
         with suppress(Exception):
             return self.groups[self.active_group_idx]
         return None
 
     @property
-    def active_window(self) -> Optional[WindowType]:
+    def active_window(self) -> WindowType | None:
         with suppress(Exception):
             return self.id_map[self.groups[self.active_group_idx].active_window_id]
         return None
 
     @property
-    def active_group_main(self) -> Optional[WindowType]:
+    def active_group_main(self) -> WindowType | None:
         with suppress(Exception):
             return self.id_map[self.groups[self.active_group_idx].main_window_id]
         return None
 
-    def set_active_window_group_for(self, x: WindowOrId, for_keep_focus: Optional[WindowType] = None) -> None:
+    def set_active_window_group_for(self, x: WindowOrId, for_keep_focus: WindowType | None = None) -> None:
         try:
             q = self.id_map[x] if isinstance(x, int) else x
         except KeyError:
@@ -329,15 +331,15 @@ class WindowList:
     def add_window(
         self,
         window: WindowType,
-        group_of: Optional[WindowOrId] = None,
-        next_to: Optional[WindowOrId] = None,
+        group_of: WindowOrId | None = None,
+        next_to: WindowOrId | None = None,
         before: bool = False,
         make_active: bool = True,
         head_of_group: bool = False,
     ) -> WindowGroup:
         self.all_windows.append(window)
         self.id_map[window.id] = window
-        target_group: Optional[WindowGroup] = None
+        target_group: WindowGroup | None = None
 
         if group_of is not None:
             target_group = self.group_for_window(group_of)
@@ -394,14 +396,14 @@ class WindowList:
         if old_active_window is not new_active_window:
             self.notify_on_active_window_change(old_active_window, new_active_window)
 
-    def active_window_in_nth_group(self, n: int, clamp: bool = False) -> Optional[WindowType]:
+    def active_window_in_nth_group(self, n: int, clamp: bool = False) -> WindowType | None:
         if clamp:
             n = max(0, min(n, self.num_groups - 1))
         if 0 <= n < self.num_groups:
             return self.id_map.get(self.groups[n].active_window_id)
         return None
 
-    def active_window_in_group_id(self, group_id: int) -> Optional[WindowType]:
+    def active_window_in_group_id(self, group_id: int) -> WindowType | None:
         for g in self.groups:
             if g.id == group_id:
                 return self.id_map.get(g.active_window_id)
@@ -410,7 +412,7 @@ class WindowList:
     def activate_next_window_group(self, delta: int) -> None:
         self.set_active_group_idx(wrap_increment(self.active_group_idx, self.num_groups, delta))
 
-    def move_window_group(self, by: Optional[int] = None, to_group: Optional[int] = None) -> bool:
+    def move_window_group(self, by: int | None = None, to_group: int | None = None) -> bool:
         if self.active_group_idx < 0 or not self.groups:
             return False
         target = -1
@@ -429,7 +431,7 @@ class WindowList:
             return True
         return False
 
-    def compute_needs_borders_map(self, draw_active_borders: bool) -> Dict[int, bool]:
+    def compute_needs_borders_map(self, draw_active_borders: bool) -> dict[int, bool]:
         ag = self.active_group
         return {gr.id: ((gr is ag and draw_active_borders) or gr.needs_attention) for gr in self.groups}
 
